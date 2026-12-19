@@ -1,0 +1,27 @@
+# Rust / Tauri build artifacts
+/src-tauri/target/
+/target/
+/src-tauri/gen/schemas/
+*.pdb
+
+# Cargo lock (optional; keep committed for apps if generated)
+# Cargo.lock
+
+# Windows / OS files
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Editors / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Logs & temporary files
+*.log
+*.tmp
+
+# Local secrets / env files
+.env
+.env.*

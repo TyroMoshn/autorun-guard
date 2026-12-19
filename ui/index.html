@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AutorunGuard — Whitelist автозапуска</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            <path d="m9 12 2 2 4-4"/>
+          </svg>
+        </div>
+        <div>
+          <h1>AutorunGuard</h1>
+          <p class="subtitle">Whitelist-охранник автозапуска Windows 10</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div id="adminBadge" class="badge badge-warn" title="Для блокировки HKLM, общей папки автозагрузки и задач планировщика нужны права администратора">
+          Без прав админа
+        </div>
+        <button id="btnElevate" class="btn btn-amber hidden" title="Перезапустить с запросом UAC">
+          Запустить от админа
+        </button>
+
+        <label class="guard-pill" title="Включить или приостановить фоновый мониторинг автозапуска">
+          <span class="pulse-dot" id="guardDot"></span>
+          <span id="guardLabel">Охрана активна</span>
+          <input type="checkbox" id="toggleGuardMaster" checked />
+        </label>
+
+        <button id="btnRescan" class="btn btn-primary">
+          Сканировать
+        </button>
+      </div>
+    </header>
+
+    <!-- Stats Strip -->
+    <section class="stats-grid">
+      <button class="stat-card" data-jump-tab="allowed">
+        <span class="stat-label">В Whitelist</span>
+        <span class="stat-value text-green" id="statAllowed">0</span>
+      </button>
+      <button class="stat-card" data-jump-tab="disabled">
+        <span class="stat-label">Отключено</span>
+        <span class="stat-value text-muted" id="statDisabled">0</span>
+      </button>
+      <button class="stat-card" data-jump-tab="quarantine">
+        <span class="stat-label">Заблокировано / Новые</span>
+        <span class="stat-value text-red" id="statQuarantine">0</span>
+      </button>
+      <button class="stat-card" data-jump-tab="all">
+        <span class="stat-label">Всего записей</span>
+        <span class="stat-value" id="statTotal">0</span>
+      </button>
+    </section>
+
+    <!-- Alert Banner -->
+    <div id="alertBanner" class="alert-banner hidden">
+      <div class="alert-banner-text">
+        <strong>Обнаружены несанкционированные изменения автозапуска:</strong>
+        <span id="alertBannerCount">0</span> записей требуют проверки или находятся в карантине.
+      </div>
+      <button class="btn btn-danger btn-sm" id="btnOpenQuarantine">Открыть карантин</button>
+    </div>
+
+    <!-- Navigation & Filters -->
+    <nav class="toolbar">
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-tab="all">Все</button>
+        <button class="tab" data-tab="allowed">Whitelist</button>
+        <button class="tab" data-tab="disabled">Отключённые</button>
+        <button class="tab" data-tab="quarantine">
+          Карантин <span class="tab-count hidden" id="quarantineTabCount">0</span>
+        </button>
+        <button class="tab" data-tab="events">Журнал</button>
+        <button class="tab" data-tab="settings">Настройки</button>
+      </div>
+
+      <div class="filters" id="entryFilters">
+        <input
+          type="search"
+          id="searchInput"
+          class="input-search"
+          placeholder="Поиск по имени, пути или ветке реестра..."
+        />
+        <select id="sourceFilter" class="select-input">
+          <option value="all">Все источники</option>
+          <option value="hkcu">Реестр HKCU</option>
+          <option value="hklm">Реестр HKLM / WOW64</option>
+          <option value="folder">Папки автозагрузки</option>
+          <option value="task">Планировщик задач</option>
+        </select>
+      </div>
+    </nav>
+
+    <!-- Main Content Area -->
+    <main class="content">
+      <!-- Entries List View -->
+      <section id="viewEntries" class="panel">
+        <div id="entriesContainer" class="entries-list"></div>
+      </section>
+
+      <!-- Event Log View -->
+      <section id="viewEvents" class="panel hidden">
+        <div class="panel-header">
+          <h2>Журнал событий охранника</h2>
+          <button id="btnClearEvents" class="btn btn-ghost btn-sm">Очистить журнал</button>
+        </div>
+        <div id="eventsContainer" class="events-list"></div>
+      </section>
+
+      <!-- Settings View -->
+      <section id="viewSettings" class="panel hidden">
+        <div class="panel-header">
+          <h2>Настройки AutorunGuard</h2>
+        </div>
+
+        <div class="settings-grid">
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Жёсткий Whitelist (автоблокировка)</div>
+              <div class="setting-desc">
+                Сразу убирать новые и повторно добавленные программы из реестра/папок и отключать новые задачи планировщика.
+              </div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="setAutoBlock" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Контроль Планировщика задач (Logon / Boot)</div>
+              <div class="setting-desc">
+                Отслеживать сторонние задачи Windows Task Scheduler, запускаемые при входе или старте системы.
+              </div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="setScanTasks" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Сворачивать в системный трей при закрытии</div>
+              <div class="setting-desc">
+                Кнопка «×» скрывает окно в трей, оставляя фоновый мониторинг включённым. Полный выход — через меню трея.
+              </div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="setMinimizeTray" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Запускать AutorunGuard вместе с Windows</div>
+              <div class="setting-desc">
+                Добавляет AutorunGuard в HKCU\Run с флагом <code>--minimized</code> и автоматически вносит в Whitelist.
+              </div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="setSelfAutostart" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Интервал проверки реестра и папок (сек.)</div>
+              <div class="setting-desc">
+                Как часто охранник сверяет состояние автозапуска с Whitelist (от 1 до 60 сек.).
+              </div>
+            </div>
+            <input type="number" id="setPollInterval" class="input-number" min="1" max="60" value="2" />
+          </div>
+        </div>
+
+        <div class="settings-footer">
+          <div class="data-path-box">
+            <span class="muted">Папка базы и карантина:</span>
+            <code id="dataDirPath">—</code>
+          </div>
+          <div class="settings-buttons">
+            <button id="btnOpenDataDir" class="btn btn-ghost">Открыть папку</button>
+            <button id="btnExportJson" class="btn btn-ghost">Экспорт Whitelist (JSON)</button>
+            <button id="btnSaveSettings" class="btn btn-primary">Сохранить настройки</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
