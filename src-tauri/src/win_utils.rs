@@ -1,8 +1,12 @@
+use crate::models::{params_map, AppError};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+#[cfg(windows)]
+const MAIN_WINDOW_PROP: &str = "AutorunGuard.MainWindow";
 
 /// Holds a process-wide named mutex on Windows to prevent multiple instances
 /// from racing on whitelist.json and quarantine files.
@@ -111,19 +115,68 @@ fn path_to_wide_null(p: &Path) -> Vec<u16> {
         .collect()
 }
 
+/// Tags the main application window with a language-independent Win32 property so a
+/// second instance can locate and focus it regardless of the active UI locale.
+#[cfg(windows)]
+pub fn tag_main_window(hwnd_raw: isize) {
+    use windows_sys::Win32::Foundation::{HANDLE, HWND};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetPropW;
+
+    if hwnd_raw == 0 {
+        return;
+    }
+    let prop = to_wide_null(MAIN_WINDOW_PROP);
+    unsafe {
+        SetPropW(hwnd_raw as HWND, prop.as_ptr(), 1isize as HANDLE);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn tag_main_window(_hwnd_raw: isize) {}
+
+/// Removes the locale-independent Win32 property when the main window is destroyed.
+#[cfg(windows)]
+pub fn untag_main_window(hwnd_raw: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::RemovePropW;
+
+    if hwnd_raw == 0 {
+        return;
+    }
+    let prop = to_wide_null(MAIN_WINDOW_PROP);
+    unsafe {
+        RemovePropW(hwnd_raw as HWND, prop.as_ptr());
+    }
+}
+
+#[cfg(not(windows))]
+pub fn untag_main_window(_hwnd_raw: isize) {}
+
 #[cfg(windows)]
 fn focus_existing_window() {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        EnumWindows, GetPropW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
     };
 
-    let title = to_wide_null("AutorunGuard — Whitelist автозапуска");
-    unsafe {
-        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-        if !hwnd.is_null() {
-            ShowWindow(hwnd, SW_RESTORE);
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let prop_ptr = lparam as *const u16;
+        if !GetPropW(hwnd, prop_ptr).is_null() {
+            let cmd = if IsIconic(hwnd) != 0 {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            };
+            ShowWindow(hwnd, cmd);
             SetForegroundWindow(hwnd);
+            return 0;
         }
+        1
+    }
+
+    let prop = to_wide_null(MAIN_WINDOW_PROP);
+    unsafe {
+        EnumWindows(Some(enum_proc), prop.as_ptr() as LPARAM);
     }
 }
 
@@ -144,7 +197,7 @@ pub fn windows_exe(exe_name: &str) -> PathBuf {
 }
 
 /// Atomically replaces `dst` with `src` using `MoveFileExW` on Windows.
-pub fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
+pub fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), AppError> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Storage::FileSystem::{
@@ -161,15 +214,26 @@ pub fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
             )
         };
         if ok == 0 {
-            let err = std::io::Error::last_os_error();
-            return Err(format!("Ошибка атомарной замены файла: {err}"));
+            let detail = std::io::Error::last_os_error().to_string();
+            return Err(AppError::with_params(
+                "atomic_replace_failed",
+                format!("Failed to atomically replace file: {detail}"),
+                params_map([("detail", detail)]),
+            ));
         }
         Ok(())
     }
 
     #[cfg(not(windows))]
     {
-        std::fs::rename(src, dst).map_err(|e| format!("Ошибка переименования файла: {e}"))
+        std::fs::rename(src, dst).map_err(|e| {
+            let detail = e.to_string();
+            AppError::with_params(
+                "atomic_replace_failed",
+                format!("Failed to replace file: {detail}"),
+                params_map([("detail", detail)]),
+            )
+        })
     }
 }
 
@@ -209,12 +273,18 @@ pub fn is_elevated() -> bool {
 
 /// Triggers a Windows UAC prompt to relaunch the current executable as Administrator.
 #[cfg(windows)]
-pub fn relaunch_as_admin() -> Result<(), String> {
+pub fn relaunch_as_admin() -> Result<(), AppError> {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    let exe =
-        std::env::current_exe().map_err(|e| format!("Не удалось определить путь к exe: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| {
+        let detail = e.to_string();
+        AppError::with_params(
+            "self_exe_path_failed",
+            format!("Failed to determine executable path: {detail}"),
+            params_map([("detail", detail)]),
+        )
+    })?;
 
     let verb = to_wide_null("runas");
     let file = path_to_wide_null(&exe);
@@ -231,34 +301,50 @@ pub fn relaunch_as_admin() -> Result<(), String> {
     };
 
     if (result as isize) <= 32 {
-        return Err("Запуск от имени администратора был отменён или завершился ошибкой".to_string());
+        return Err(AppError::new(
+            "uac_cancelled",
+            "Administrator relaunch was cancelled or failed",
+        ));
     }
     Ok(())
 }
 
 #[cfg(not(windows))]
-pub fn relaunch_as_admin() -> Result<(), String> {
-    Err("Повышение прав через UAC доступно только в Windows".to_string())
+pub fn relaunch_as_admin() -> Result<(), AppError> {
+    Err(AppError::new(
+        "uac_windows_only",
+        "UAC elevation is only available on Windows",
+    ))
 }
 
 /// Opens a folder in Windows Explorer using full `%SystemRoot%\explorer.exe` path.
 #[cfg(windows)]
-pub fn open_folder_in_explorer(path: &Path) -> Result<(), String> {
+pub fn open_folder_in_explorer(path: &Path) -> Result<(), AppError> {
     std::process::Command::new(windows_exe("explorer.exe"))
         .arg(path)
         .spawn()
-        .map_err(|e| format!("Не удалось открыть проводник: {e}"))?;
+        .map_err(|e| {
+            let detail = e.to_string();
+            AppError::with_params(
+                "open_folder_failed",
+                format!("Failed to open Explorer: {detail}"),
+                params_map([("detail", detail)]),
+            )
+        })?;
     Ok(())
 }
 
 #[cfg(not(windows))]
-pub fn open_folder_in_explorer(_path: &Path) -> Result<(), String> {
-    Err("Открытие проводника доступно только в Windows".to_string())
+pub fn open_folder_in_explorer(_path: &Path) -> Result<(), AppError> {
+    Err(AppError::new(
+        "windows_only",
+        "Opening Explorer is only available on Windows",
+    ))
 }
 
 /// Extracts the executable/file path from a startup command line and reveals it in Explorer.
 #[cfg(windows)]
-pub fn reveal_command_in_explorer(command: &str, location: &str) -> Result<(), String> {
+pub fn reveal_command_in_explorer(command: &str, location: &str) -> Result<(), AppError> {
     let target = extract_existing_path(command)
         .or_else(|| {
             let loc = PathBuf::from(location);
@@ -268,20 +354,35 @@ pub fn reveal_command_in_explorer(command: &str, location: &str) -> Result<(), S
                 None
             }
         })
-        .ok_or_else(|| "Не удалось найти файл на диске по этой команде".to_string())?;
+        .ok_or_else(|| {
+            AppError::new(
+                "file_location_not_found",
+                "Could not find the file on disk for this command",
+            )
+        })?;
 
     let mut arg = std::ffi::OsString::from("/select,");
     arg.push(target.as_os_str());
     std::process::Command::new(windows_exe("explorer.exe"))
         .arg(arg)
         .spawn()
-        .map_err(|e| format!("Не удалось открыть проводник: {e}"))?;
+        .map_err(|e| {
+            let detail = e.to_string();
+            AppError::with_params(
+                "open_folder_failed",
+                format!("Failed to open Explorer: {detail}"),
+                params_map([("detail", detail)]),
+            )
+        })?;
     Ok(())
 }
 
 #[cfg(not(windows))]
-pub fn reveal_command_in_explorer(_command: &str, _location: &str) -> Result<(), String> {
-    Err("Открытие расположения файла доступно только в Windows".to_string())
+pub fn reveal_command_in_explorer(_command: &str, _location: &str) -> Result<(), AppError> {
+    Err(AppError::new(
+        "windows_only",
+        "Revealing file locations is only available on Windows",
+    ))
 }
 
 #[cfg(windows)]

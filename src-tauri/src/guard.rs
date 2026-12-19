@@ -1,7 +1,9 @@
 use crate::enforcer;
+use crate::i18n;
 use crate::models::{
-    compute_entry_id, detect_critical_hint, AppStateData, EntryStatus, GuardAlertPayload,
-    GuardEvent, GuardSettings, ScannedEntry, SourceKind, StartupEntry, UiSnapshot, UiStats,
+    compute_entry_id, detect_critical_key, params_map, AppError, AppStateData, EntryStatus,
+    GuardAlertPayload, GuardEvent, GuardSettings, ScannedEntry, SourceKind, StartupEntry,
+    UiSnapshot, UiStats,
 };
 use crate::scanner;
 use crate::storage::StoragePaths;
@@ -14,13 +16,16 @@ use tauri_plugin_notification::NotificationExt;
 
 enum EnforceReason {
     Tampered {
-        summary: String,
+        old: String,
+        new: String,
+        is_command: bool,
     },
     Reappeared {
         location: String,
-        source_label: &'static str,
+        source_key: &'static str,
     },
     NewEntry {
+        source_key: &'static str,
         source_label: &'static str,
         command: String,
     },
@@ -58,6 +63,11 @@ impl GuardEngine {
         self.op_lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub fn active_locale(&self) -> String {
+        let state = self.lock_state();
+        i18n::resolve_locale(state.settings.language.as_deref())
+    }
+
     pub fn snapshot(&self) -> UiSnapshot {
         let state = self.lock_state();
         let mut allowed = 0;
@@ -88,13 +98,32 @@ impl GuardEngine {
                 && e.present_in_system
         });
 
+        let settings = state.settings.clone();
+        let active_locale = i18n::resolve_locale(settings.language.as_deref());
+
+        let entries = state
+            .entries
+            .iter()
+            .cloned()
+            .map(|mut e| {
+                if e.critical_key.is_none() {
+                    e.critical_key = detect_critical_key(&e.name, &e.command);
+                }
+                e.critical_badge = None;
+                e.critical_hint = None;
+                e.source_label = e.source.label().to_string();
+                e
+            })
+            .collect();
+
         UiSnapshot {
             is_admin: win_utils::is_elevated(),
             self_autostart: enforcer::is_self_hkcu_autostart_enabled() || self_task_active,
             initialized: state.initialized,
             data_dir: self.paths.data_dir.to_string_lossy().to_string(),
-            settings: state.settings.clone(),
-            entries: state.entries.clone(),
+            active_locale,
+            settings,
+            entries,
             events: state.events.clone(),
             stats: UiStats {
                 total: state.entries.len(),
@@ -130,6 +159,7 @@ impl GuardEngine {
         // Phase 3: Reconcile scanned items against in-memory state and queue enforcer work.
         {
             let mut state = self.lock_state();
+            let active_locale = i18n::resolve_locale(state.settings.language.as_deref());
 
             if !state.initialized {
                 let mut active_count = 0usize;
@@ -151,14 +181,16 @@ impl GuardEngine {
                     ));
                 }
                 state.initialized = true;
-                state.push_event(GuardEvent::new(
+                state.push_event(GuardEvent::structured(
                     "info",
-                    "Инициализация Whitelist",
-                    "Система",
+                    "init_whitelist",
+                    "Whitelist initialized",
+                    "System",
+                    Some("system"),
                     format!(
-                        "Базовый снимок создан: {} активных записей добавлено в белый список",
-                        active_count
+                        "Baseline snapshot created: {active_count} active entries added to the whitelist"
                     ),
+                    Some(params_map([("count", active_count.to_string())])),
                 ));
                 let _ = self.paths.save(&state);
                 changed = true;
@@ -204,11 +236,14 @@ impl GuardEngine {
                         state.entries[idx].last_seen = now.clone();
 
                         // Backfill metadata for entries migrated from v0.1.0 without triggering false alerts.
-                        if state.entries[idx].reg_value_type.is_none() && item.reg_value_type.is_some() {
+                        if state.entries[idx].reg_value_type.is_none()
+                            && item.reg_value_type.is_some()
+                        {
                             state.entries[idx].reg_value_type = item.reg_value_type.clone();
                             changed = true;
                         }
-                        if state.entries[idx].content_hash.is_none() && item.content_hash.is_some() {
+                        if state.entries[idx].content_hash.is_none() && item.content_hash.is_some()
+                        {
                             state.entries[idx].content_hash = item.content_hash.clone();
                             changed = true;
                         }
@@ -238,40 +273,68 @@ impl GuardEngine {
                                     state.entries[idx].present_in_system = true;
                                     changed = true;
 
-                                    let summary = if command_changed {
-                                        format!("Было: {} -> Стало: {}", old_command, item.command)
+                                    let (old_val, new_val) = if command_changed {
+                                        (old_command.clone(), item.command.clone())
                                     } else {
-                                        format!(
-                                            "Содержимое файла изменено (SHA-256: {} -> {})",
-                                            short_hash(old_hash.as_deref()),
-                                            short_hash(item.content_hash.as_deref())
+                                        (
+                                            short_hash(old_hash.as_deref()).to_string(),
+                                            short_hash(item.content_hash.as_deref()).to_string(),
                                         )
                                     };
 
                                     if guard_enabled && auto_block {
                                         to_enforce.push(PendingEnforce {
                                             entry: state.entries[idx].clone(),
-                                            reason: EnforceReason::Tampered { summary },
+                                            reason: EnforceReason::Tampered {
+                                                old: old_val,
+                                                new: new_val,
+                                                is_command: command_changed,
+                                            },
                                         });
                                     } else {
-                                        state.push_event(GuardEvent::new(
-                                            "warn",
-                                            "Изменена запись в Whitelist",
-                                            &item.name,
-                                            summary,
-                                        ));
-                                        alerts.push(GuardAlertPayload {
-                                            title: format!("Изменена запись: {}", item.name),
-                                            message: if command_changed {
-                                                "Команда запуска в Whitelist была изменена извне."
-                                                    .to_string()
-                                            } else {
-                                                "Содержимое файла автозагрузки было изменено извне."
-                                                    .to_string()
-                                            },
-                                            level: "block".to_string(),
-                                            entry_id: id,
-                                        });
+                                        if command_changed {
+                                            state.push_event(GuardEvent::structured(
+                                                "warn",
+                                                "entry_tampered_command",
+                                                "Whitelisted entry modified",
+                                                &item.name,
+                                                None,
+                                                format!("Was: {old_val} -> Now: {new_val}"),
+                                                Some(params_map([
+                                                    ("old", old_val),
+                                                    ("new", new_val),
+                                                ])),
+                                            ));
+                                            alerts.push(build_alert(
+                                                &active_locale,
+                                                "alert.entry_tampered_command",
+                                                "block",
+                                                id,
+                                                &[("name", &item.name)],
+                                            ));
+                                        } else {
+                                            state.push_event(GuardEvent::structured(
+                                                "warn",
+                                                "entry_tampered_file",
+                                                "Whitelisted file modified",
+                                                &item.name,
+                                                None,
+                                                format!(
+                                                    "File contents changed (SHA-256: {old_val} -> {new_val})"
+                                                ),
+                                                Some(params_map([
+                                                    ("old", old_val),
+                                                    ("new", new_val),
+                                                ])),
+                                            ));
+                                            alerts.push(build_alert(
+                                                &active_locale,
+                                                "alert.entry_tampered_file",
+                                                "block",
+                                                id,
+                                                &[("name", &item.name)],
+                                            ));
+                                        }
                                     }
                                 } else if !state.entries[idx].present_in_system {
                                     state.entries[idx].present_in_system = true;
@@ -293,7 +356,7 @@ impl GuardEngine {
                                         entry: state.entries[idx].clone(),
                                         reason: EnforceReason::Reappeared {
                                             location: item.location.clone(),
-                                            source_label: item.source.label(),
+                                            source_key: item.source.key(),
                                         },
                                     });
                                 } else {
@@ -337,27 +400,37 @@ impl GuardEngine {
                             to_enforce.push(PendingEnforce {
                                 entry: candidate,
                                 reason: EnforceReason::NewEntry {
+                                    source_key: item.source.key(),
                                     source_label: item.source.label(),
                                     command: item.command.clone(),
                                 },
                             });
                         } else {
-                            state.push_event(GuardEvent::new(
+                            let source_key = item.source.key();
+                            let source_label = item.source.label();
+                            state.push_event(GuardEvent::structured(
                                 "warn",
-                                "Обнаружен новый автозапуск",
+                                "new_detected",
+                                "New autorun entry detected",
                                 &item.name,
-                                format!("{} | {}", item.source.label(), item.command),
+                                None,
+                                format!("{source_label} | {}", item.command),
+                                Some(params_map([
+                                    ("source_key", source_key.to_string()),
+                                    ("source", source_label.to_string()),
+                                    ("command", item.command.clone()),
+                                ])),
                             ));
                             if guard_enabled {
-                                alerts.push(GuardAlertPayload {
-                                    title: format!("Новый автозапуск: {}", item.name),
-                                    message: format!(
-                                        "Добавлен в {} (автоблокировка отключена).",
-                                        item.source.label()
-                                    ),
-                                    level: "warn".to_string(),
-                                    entry_id: id,
-                                });
+                                let localized_source =
+                                    i18n::t(&active_locale, &format!("source.{source_key}"));
+                                alerts.push(build_alert(
+                                    &active_locale,
+                                    "alert.new_detected",
+                                    "warn",
+                                    id,
+                                    &[("name", &item.name), ("source", &localized_source)],
+                                ));
                             }
                         }
                     }
@@ -375,51 +448,79 @@ impl GuardEngine {
         // Phase 5: Apply enforcer results under state lock and persist once.
         if !enforce_results.is_empty() || changed {
             let mut state = self.lock_state();
+            let active_locale = i18n::resolve_locale(state.settings.language.as_deref());
             for (job, res) in enforce_results {
                 let id = job.entry.id.clone();
                 let name = job.entry.name.clone();
                 let entry_opt = state.entries.iter_mut().find(|e| e.id == id);
 
                 match (job.reason, res) {
-                    (EnforceReason::Tampered { summary }, Ok(qpath)) => {
+                    (
+                        EnforceReason::Tampered {
+                            old,
+                            new,
+                            is_command,
+                        },
+                        Ok(qpath),
+                    ) => {
                         if let Some(entry) = entry_opt {
                             entry.present_in_system = false;
                             if qpath.is_some() {
                                 entry.quarantine_path = qpath;
                             }
                         }
-                        state.push_event(GuardEvent::new(
+                        if is_command {
+                            state.push_event(GuardEvent::structured(
+                                "block",
+                                "tamper_blocked_command",
+                                "Tampering blocked",
+                                &name,
+                                None,
+                                format!("Was: {old} -> Now: {new}"),
+                                Some(params_map([("old", old), ("new", new)])),
+                            ));
+                        } else {
+                            state.push_event(GuardEvent::structured(
+                                "block",
+                                "tamper_blocked_file",
+                                "Tampering blocked",
+                                &name,
+                                None,
+                                format!("File contents changed (SHA-256: {old} -> {new})"),
+                                Some(params_map([("old", old), ("new", new)])),
+                            ));
+                        }
+                        alerts.push(build_alert(
+                            &active_locale,
+                            "alert.tamper_blocked",
                             "block",
-                            "Подмена заблокирована",
-                            &name,
-                            summary,
+                            id,
+                            &[("name", &name)],
                         ));
-                        alerts.push(GuardAlertPayload {
-                            title: format!("Подмена заблокирована: {}", name),
-                            message: "Изменённая запись из Whitelist остановлена.".to_string(),
-                            level: "block".to_string(),
-                            entry_id: id,
-                        });
                     }
                     (EnforceReason::Tampered { .. }, Err(err)) => {
-                        state.push_event(GuardEvent::new(
+                        let err_msg = err.to_string();
+                        state.push_event(GuardEvent::structured(
                             "error",
-                            "Подмена (ошибка блокировки)",
+                            "tamper_block_failed",
+                            "Tampering (block failed)",
                             &name,
-                            err,
+                            None,
+                            err_msg.clone(),
+                            Some(params_map([("error", err_msg)])),
                         ));
-                        alerts.push(GuardAlertPayload {
-                            title: format!("Подмена (нужны права): {}", name),
-                            message: "Не удалось автоматически заблокировать изменённую запись."
-                                .to_string(),
-                            level: "block".to_string(),
-                            entry_id: id,
-                        });
+                        alerts.push(build_alert(
+                            &active_locale,
+                            "alert.tamper_block_failed",
+                            "block",
+                            id,
+                            &[("name", &name)],
+                        ));
                     }
                     (
                         EnforceReason::Reappeared {
                             location,
-                            source_label,
+                            source_key,
                         },
                         Ok(qpath),
                     ) => {
@@ -430,36 +531,44 @@ impl GuardEngine {
                                 entry.quarantine_path = qpath;
                             }
                         }
-                        state.push_event(GuardEvent::new(
+                        state.push_event(GuardEvent::structured(
                             "block",
-                            "Повторная попытка заблокирована",
+                            "repeat_blocked",
+                            "Re-appearance blocked",
                             &name,
-                            format!("Источник: {}", location),
+                            None,
+                            format!("Location: {location}"),
+                            Some(params_map([("location", location)])),
                         ));
-                        alerts.push(GuardAlertPayload {
-                            title: format!("Заблокирован повтор: {}", name),
-                            message: format!(
-                                "Отключённая программа снова прописалась в {}",
-                                source_label
-                            ),
-                            level: "block".to_string(),
-                            entry_id: id,
-                        });
+                        let localized_source =
+                            i18n::t(&active_locale, &format!("source.{source_key}"));
+                        alerts.push(build_alert(
+                            &active_locale,
+                            "alert.repeat_blocked",
+                            "block",
+                            id,
+                            &[("name", &name), ("source", &localized_source)],
+                        ));
                     }
                     (EnforceReason::Reappeared { .. }, Err(err)) => {
                         if let Some(entry) = entry_opt {
                             entry.status = EntryStatus::Pending;
                             entry.present_in_system = true;
                         }
-                        state.push_event(GuardEvent::new(
+                        let err_msg = err.to_string();
+                        state.push_event(GuardEvent::structured(
                             "error",
-                            "Не удалось заблокировать повтор",
+                            "repeat_block_failed",
+                            "Failed to block re-appearance",
                             &name,
-                            err,
+                            None,
+                            err_msg.clone(),
+                            Some(params_map([("error", err_msg)])),
                         ));
                     }
                     (
                         EnforceReason::NewEntry {
+                            source_key,
                             source_label,
                             command,
                         },
@@ -470,34 +579,47 @@ impl GuardEngine {
                             entry.present_in_system = false;
                             entry.quarantine_path = qpath;
                         }
-                        state.push_event(GuardEvent::new(
+                        state.push_event(GuardEvent::structured(
                             "block",
-                            "Заблокирован новый автозапуск",
+                            "new_blocked",
+                            "New autorun entry blocked",
                             &name,
-                            format!("{} | {}", source_label, command),
+                            None,
+                            format!("{source_label} | {command}"),
+                            Some(params_map([
+                                ("source_key", source_key.to_string()),
+                                ("source", source_label.to_string()),
+                                ("command", command),
+                            ])),
                         ));
-                        alerts.push(GuardAlertPayload {
-                            title: format!("Заблокирован: {}", name),
-                            message: format!("Попытка прописаться в {} остановлена.", source_label),
-                            level: "block".to_string(),
-                            entry_id: id,
-                        });
+                        let localized_source =
+                            i18n::t(&active_locale, &format!("source.{source_key}"));
+                        alerts.push(build_alert(
+                            &active_locale,
+                            "alert.new_blocked",
+                            "block",
+                            id,
+                            &[("name", &name), ("source", &localized_source)],
+                        ));
                     }
                     (EnforceReason::NewEntry { .. }, Err(err)) => {
-                        state.push_event(GuardEvent::new(
+                        let err_msg = err.to_string();
+                        state.push_event(GuardEvent::structured(
                             "error",
-                            "Новый автозапуск (ошибка блокировки)",
+                            "new_block_failed",
+                            "New autorun (block failed)",
                             &name,
-                            err,
+                            None,
+                            err_msg.clone(),
+                            Some(params_map([("error", err_msg)])),
                         ));
-                        alerts.push(GuardAlertPayload {
-                            title: format!("Требуется действие: {}", name),
-                            message:
-                                "Обнаружен новый автозапуск, но не хватило прав для автоблокировки."
-                                    .to_string(),
-                            level: "warn".to_string(),
-                            entry_id: id,
-                        });
+                        alerts.push(build_alert(
+                            &active_locale,
+                            "alert.new_block_failed",
+                            "warn",
+                            id,
+                            &[("name", &name)],
+                        ));
                     }
                 }
                 changed = true;
@@ -525,7 +647,7 @@ impl GuardEngine {
         }
     }
 
-    pub fn allow_entry(&self, id: &str) -> Result<UiSnapshot, String> {
+    pub fn allow_entry(&self, id: &str) -> Result<UiSnapshot, AppError> {
         let _op_guard = self.lock_op();
         let entry_clone = {
             let state = self.lock_state();
@@ -534,7 +656,7 @@ impl GuardEngine {
                 .iter()
                 .find(|e| e.id == id)
                 .cloned()
-                .ok_or_else(|| "Запись не найдена".to_string())?
+                .ok_or_else(|| AppError::new("entry_not_found", "Entry not found"))?
         };
 
         enforcer::enable_or_restore(&entry_clone)?;
@@ -550,11 +672,14 @@ impl GuardEngine {
                 entry.last_seen = Utc::now().to_rfc3339();
                 let name = entry.name.clone();
                 let loc = entry.location.clone();
-                state.push_event(GuardEvent::new(
+                state.push_event(GuardEvent::structured(
                     "info",
-                    "Разрешено (Whitelist)",
-                    &name,
-                    format!("Восстановлено в {}", loc),
+                    "entry_allowed",
+                    "Allowed (Whitelist)",
+                    name,
+                    None,
+                    format!("Restored in {loc}"),
+                    Some(params_map([("location", loc)])),
                 ));
             }
             self.paths.save(&state)?;
@@ -563,7 +688,7 @@ impl GuardEngine {
         Ok(self.snapshot())
     }
 
-    pub fn disable_entry(&self, id: &str) -> Result<UiSnapshot, String> {
+    pub fn disable_entry(&self, id: &str) -> Result<UiSnapshot, AppError> {
         let _op_guard = self.lock_op();
         let entry_clone = {
             let state = self.lock_state();
@@ -572,7 +697,7 @@ impl GuardEngine {
                 .iter()
                 .find(|e| e.id == id)
                 .cloned()
-                .ok_or_else(|| "Запись не найдена".to_string())?
+                .ok_or_else(|| AppError::new("entry_not_found", "Entry not found"))?
         };
 
         let qpath = enforcer::disable_or_quarantine(&entry_clone, &self.paths.quarantine_dir)?;
@@ -587,11 +712,14 @@ impl GuardEngine {
                 }
                 let name = entry.name.clone();
                 let loc = entry.location.clone();
-                state.push_event(GuardEvent::new(
+                state.push_event(GuardEvent::structured(
                     "info",
-                    "Отключено пользователем",
-                    &name,
-                    format!("Убрано из {}", loc),
+                    "entry_disabled",
+                    "Disabled by user",
+                    name,
+                    None,
+                    format!("Removed from {loc}"),
+                    Some(params_map([("location", loc)])),
                 ));
             }
             self.paths.save(&state)?;
@@ -600,7 +728,7 @@ impl GuardEngine {
         Ok(self.snapshot())
     }
 
-    pub fn block_entry(&self, id: &str) -> Result<UiSnapshot, String> {
+    pub fn block_entry(&self, id: &str) -> Result<UiSnapshot, AppError> {
         let _op_guard = self.lock_op();
         let entry_clone = {
             let state = self.lock_state();
@@ -609,7 +737,7 @@ impl GuardEngine {
                 .iter()
                 .find(|e| e.id == id)
                 .cloned()
-                .ok_or_else(|| "Запись не найдена".to_string())?
+                .ok_or_else(|| AppError::new("entry_not_found", "Entry not found"))?
         };
 
         let qpath = enforcer::disable_or_quarantine(&entry_clone, &self.paths.quarantine_dir)?;
@@ -624,11 +752,14 @@ impl GuardEngine {
                 }
                 let name = entry.name.clone();
                 let loc = entry.location.clone();
-                state.push_event(GuardEvent::new(
+                state.push_event(GuardEvent::structured(
                     "block",
-                    "Заблокировано пользователем",
-                    &name,
-                    format!("Убрано из {}", loc),
+                    "entry_blocked",
+                    "Blocked by user",
+                    name,
+                    None,
+                    format!("Removed from {loc}"),
+                    Some(params_map([("location", loc)])),
                 ));
             }
             self.paths.save(&state)?;
@@ -637,7 +768,7 @@ impl GuardEngine {
         Ok(self.snapshot())
     }
 
-    pub fn delete_entry(&self, id: &str) -> Result<UiSnapshot, String> {
+    pub fn delete_entry(&self, id: &str) -> Result<UiSnapshot, AppError> {
         let _op_guard = self.lock_op();
         let entry_clone = {
             let state = self.lock_state();
@@ -646,7 +777,7 @@ impl GuardEngine {
                 .iter()
                 .find(|e| e.id == id)
                 .cloned()
-                .ok_or_else(|| "Запись не найдена".to_string())?
+                .ok_or_else(|| AppError::new("entry_not_found", "Entry not found"))?
         };
 
         // Propagate errors: never delete from whitelist.json if removal from Windows failed.
@@ -655,14 +786,15 @@ impl GuardEngine {
         {
             let mut state = self.lock_state();
             state.entries.retain(|e| e.id != id);
-            state.push_event(GuardEvent::new(
+            let loc = entry_clone.location.clone();
+            state.push_event(GuardEvent::structured(
                 "warn",
-                "Удалено навсегда",
-                &entry_clone.name,
-                format!(
-                    "Запись удалена из системы, списка и карантина ({})",
-                    entry_clone.location
-                ),
+                "entry_deleted",
+                "Deleted permanently",
+                entry_clone.name,
+                None,
+                format!("Entry removed from system, whitelist, and quarantine ({loc})"),
+                Some(params_map([("location", loc)])),
             ));
             self.paths.save(&state)?;
         }
@@ -670,7 +802,7 @@ impl GuardEngine {
         Ok(self.snapshot())
     }
 
-    pub fn accept_tampered(&self, id: &str) -> Result<UiSnapshot, String> {
+    pub fn accept_tampered(&self, id: &str) -> Result<UiSnapshot, AppError> {
         let _op_guard = self.lock_op();
         let entry_clone = {
             let state = self.lock_state();
@@ -679,7 +811,7 @@ impl GuardEngine {
                 .iter()
                 .find(|e| e.id == id)
                 .cloned()
-                .ok_or_else(|| "Запись не найдена".to_string())?
+                .ok_or_else(|| AppError::new("entry_not_found", "Entry not found"))?
         };
 
         enforcer::enable_or_restore(&entry_clone)?;
@@ -694,11 +826,14 @@ impl GuardEngine {
                 entry.present_in_system = true;
                 let name = entry.name.clone();
                 let cmd = entry.command.clone();
-                state.push_event(GuardEvent::new(
+                state.push_event(GuardEvent::structured(
                     "info",
-                    "Принята новая команда",
-                    &name,
-                    cmd,
+                    "tamper_accepted",
+                    "Accepted new command",
+                    name,
+                    None,
+                    cmd.clone(),
+                    Some(params_map([("command", cmd)])),
                 ));
             }
             self.paths.save(&state)?;
@@ -707,7 +842,7 @@ impl GuardEngine {
         Ok(self.snapshot())
     }
 
-    pub fn restore_tampered(&self, id: &str) -> Result<UiSnapshot, String> {
+    pub fn restore_tampered(&self, id: &str) -> Result<UiSnapshot, AppError> {
         let _op_guard = self.lock_op();
         let mut entry_clone = {
             let state = self.lock_state();
@@ -716,20 +851,19 @@ impl GuardEngine {
                 .iter()
                 .find(|e| e.id == id)
                 .cloned()
-                .ok_or_else(|| "Запись не найдена".to_string())?
+                .ok_or_else(|| AppError::new("entry_not_found", "Entry not found"))?
         };
 
         if !entry_clone.source.supports_command_restore() {
-            return Err(
-                "Откат оригинала поддерживается только для записей реестра. Для файлов и задач используйте «Принять новое» или «Удалить»."
-                    .to_string(),
-            );
+            return Err(AppError::new(
+                "restore_registry_only",
+                "Restoring the original command is supported only for registry entries. For files and tasks, use Accept or Delete.",
+            ));
         }
 
-        let original = entry_clone
-            .original_command
-            .clone()
-            .ok_or_else(|| "Оригинальная команда не сохранена".to_string())?;
+        let original = entry_clone.original_command.clone().ok_or_else(|| {
+            AppError::new("original_command_missing", "Original command was not saved")
+        })?;
         entry_clone.command = original.clone();
 
         enforcer::enable_or_restore(&entry_clone)?;
@@ -743,11 +877,14 @@ impl GuardEngine {
                 entry.status = EntryStatus::Allowed;
                 entry.present_in_system = true;
                 let name = entry.name.clone();
-                state.push_event(GuardEvent::new(
+                state.push_event(GuardEvent::structured(
                     "info",
-                    "Восстановлена оригинальная команда",
-                    &name,
-                    original,
+                    "tamper_restored",
+                    "Restored original command",
+                    name,
+                    None,
+                    original.clone(),
+                    Some(params_map([("command", original)])),
                 ));
             }
             self.paths.save(&state)?;
@@ -756,7 +893,7 @@ impl GuardEngine {
         Ok(self.snapshot())
     }
 
-    pub fn cleanup_missing_entries(&self) -> Result<UiSnapshot, String> {
+    pub fn cleanup_missing_entries(&self) -> Result<UiSnapshot, AppError> {
         let _op_guard = self.lock_op();
         {
             let mut state = self.lock_state();
@@ -766,11 +903,14 @@ impl GuardEngine {
                 .retain(|e| !(e.status == EntryStatus::Allowed && !e.present_in_system));
             let removed = before.saturating_sub(state.entries.len());
             if removed > 0 {
-                state.push_event(GuardEvent::new(
+                state.push_event(GuardEvent::structured(
                     "info",
-                    "Очистка отсутствующих записей",
+                    "cleanup_missing",
+                    "Missing entries cleaned up",
                     "Whitelist",
-                    format!("Удалено устаревших записей: {}", removed),
+                    Some("whitelist"),
+                    format!("Removed stale entries: {removed}"),
+                    Some(params_map([("count", removed.to_string())])),
                 ));
                 self.paths.save(&state)?;
             }
@@ -778,21 +918,24 @@ impl GuardEngine {
         Ok(self.snapshot())
     }
 
-    pub fn open_entry_location(&self, id: &str) -> Result<(), String> {
+    pub fn open_entry_location(&self, id: &str) -> Result<(), AppError> {
         let (command, location) = {
             let state = self.lock_state();
             let entry = state
                 .entries
                 .iter()
                 .find(|e| e.id == id)
-                .ok_or_else(|| "Запись не найдена".to_string())?;
+                .ok_or_else(|| AppError::new("entry_not_found", "Entry not found"))?;
             (entry.command.clone(), entry.location.clone())
         };
         win_utils::reveal_command_in_explorer(&command, &location)
     }
 
-    pub fn update_settings(&self, mut settings: GuardSettings) -> Result<UiSnapshot, String> {
+    pub fn update_settings(&self, mut settings: GuardSettings) -> Result<UiSnapshot, AppError> {
         settings.poll_interval_secs = settings.poll_interval_secs.clamp(1, 60);
+        if let Some(code) = settings.language.as_deref() {
+            settings.language = Some(i18n::resolve_locale(Some(code)));
+        }
         {
             let mut state = self.lock_state();
             state.settings = settings;
@@ -801,7 +944,7 @@ impl GuardEngine {
         Ok(self.snapshot())
     }
 
-    pub fn toggle_self_autostart(&self, enable: bool) -> Result<UiSnapshot, String> {
+    pub fn toggle_self_autostart(&self, enable: bool) -> Result<UiSnapshot, AppError> {
         let _op_guard = self.lock_op();
         let maybe_scanned = enforcer::set_self_autostart(enable)?;
         let now = Utc::now().to_rfc3339();
@@ -841,26 +984,39 @@ impl GuardEngine {
                     );
                 }
 
-                let details = if item.source == SourceKind::ScheduledTask {
-                    "Создана задача планировщика (с правами администратора) и внесена в Whitelist"
+                if item.source == SourceKind::ScheduledTask {
+                    state.push_event(GuardEvent::structured(
+                        "info",
+                        "self_autostart_enabled_task",
+                        "AutorunGuard autostart enabled",
+                        enforcer::SELF_AUTORUN_NAME,
+                        None,
+                        "Elevated Task Scheduler entry created and added to whitelist",
+                        None,
+                    ));
                 } else {
-                    "Добавлен в HKCU\\Run и автоматически внесён в Whitelist"
-                };
-                state.push_event(GuardEvent::new(
-                    "info",
-                    "Автозапуск AutorunGuard включён",
-                    enforcer::SELF_AUTORUN_NAME,
-                    details,
-                ));
+                    state.push_event(GuardEvent::structured(
+                        "info",
+                        "self_autostart_enabled_hkcu",
+                        "AutorunGuard autostart enabled",
+                        enforcer::SELF_AUTORUN_NAME,
+                        None,
+                        "Added to HKCU\\Run and automatically whitelisted",
+                        None,
+                    ));
+                }
             } else {
                 state
                     .entries
                     .retain(|e| e.id != hkcu_self_id && e.id != task_self_id);
-                state.push_event(GuardEvent::new(
+                state.push_event(GuardEvent::structured(
                     "info",
-                    "Автозапуск AutorunGuard отключён",
+                    "self_autostart_disabled",
+                    "AutorunGuard autostart disabled",
                     enforcer::SELF_AUTORUN_NAME,
-                    "Удалён из автозапуска Windows",
+                    None,
+                    "Removed from Windows startup",
+                    None,
                 ));
             }
             self.paths.save(&state)?;
@@ -869,7 +1025,7 @@ impl GuardEngine {
         Ok(self.snapshot())
     }
 
-    pub fn clear_events(&self) -> Result<UiSnapshot, String> {
+    pub fn clear_events(&self) -> Result<UiSnapshot, AppError> {
         {
             let mut state = self.lock_state();
             state.events.clear();
@@ -878,10 +1034,16 @@ impl GuardEngine {
         Ok(self.snapshot())
     }
 
-    pub fn export_json(&self) -> Result<String, String> {
+    pub fn export_json(&self) -> Result<String, AppError> {
         let state = self.lock_state();
-        serde_json::to_string_pretty(&*state)
-            .map_err(|e| format!("Ошибка экспорта JSON: {e}"))
+        serde_json::to_string_pretty(&*state).map_err(|e| {
+            let detail = e.to_string();
+            AppError::with_params(
+                "export_json_failed",
+                format!("Failed to export JSON: {detail}"),
+                params_map([("detail", detail)]),
+            )
+        })
     }
 
     pub fn start_background_watcher(&self, app_handle: AppHandle) {
@@ -928,6 +1090,21 @@ impl GuardEngine {
     }
 }
 
+fn build_alert(
+    locale: &str,
+    prefix: &str,
+    level: &str,
+    entry_id: String,
+    params: &[(&str, &str)],
+) -> GuardAlertPayload {
+    GuardAlertPayload {
+        title: i18n::t_fmt(locale, &format!("{prefix}.title"), params),
+        message: i18n::t_fmt(locale, &format!("{prefix}.body"), params),
+        level: level.to_string(),
+        entry_id,
+    }
+}
+
 fn short_hash(h: Option<&str>) -> &str {
     match h {
         Some(s) if s.len() >= 10 => &s[..10],
@@ -944,10 +1121,6 @@ fn build_entry(
     quarantine_path: Option<String>,
     now: &str,
 ) -> StartupEntry {
-    let (critical_badge, critical_hint) = match detect_critical_hint(&item.name, &item.command) {
-        Some((badge, hint)) => (Some(badge), Some(hint)),
-        None => (None, None),
-    };
     StartupEntry {
         id,
         name: item.name.clone(),
@@ -962,8 +1135,9 @@ fn build_entry(
         status,
         present_in_system,
         quarantine_path,
-        critical_hint,
-        critical_badge,
+        critical_key: detect_critical_key(&item.name, &item.command),
+        critical_hint: None,
+        critical_badge: None,
         reg_value_type: item.reg_value_type.clone(),
         content_hash: item.content_hash.clone(),
         original_content_hash: None,

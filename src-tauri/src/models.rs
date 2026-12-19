@@ -1,6 +1,53 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fmt;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AppError {
+    pub code: String,
+    pub message: String,
+    pub params: BTreeMap<String, String>,
+}
+
+impl AppError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            params: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_params(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        params: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            params,
+        }
+    }
+}
+
+impl fmt::Display for AppError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AppError {}
+
+pub fn params_map<const N: usize>(pairs: [(&str, String); N]) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for (k, v) in pairs {
+        map.insert(k.to_string(), v);
+    }
+    map
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SourceKind {
@@ -16,17 +63,33 @@ pub enum SourceKind {
 }
 
 impl SourceKind {
+    /// Exact serialized serde name used as the i18n key suffix (`source.<key>`).
+    pub fn key(&self) -> &'static str {
+        match self {
+            SourceKind::RegistryHkcuRun => "RegistryHkcuRun",
+            SourceKind::RegistryHkcuRunOnce => "RegistryHkcuRunOnce",
+            SourceKind::RegistryHklmRun => "RegistryHklmRun",
+            SourceKind::RegistryHklmRunOnce => "RegistryHklmRunOnce",
+            SourceKind::RegistryWow64Run => "RegistryWow64Run",
+            SourceKind::RegistryWow64RunOnce => "RegistryWow64RunOnce",
+            SourceKind::StartupFolderUser => "StartupFolderUser",
+            SourceKind::StartupFolderAllUsers => "StartupFolderAllUsers",
+            SourceKind::ScheduledTask => "ScheduledTask",
+        }
+    }
+
+    /// English fallback label for readability in persisted whitelist.json.
     pub fn label(&self) -> &'static str {
         match self {
-            SourceKind::RegistryHkcuRun => "Реестр HKCU\\Run",
-            SourceKind::RegistryHkcuRunOnce => "Реестр HKCU\\RunOnce",
-            SourceKind::RegistryHklmRun => "Реестр HKLM\\Run",
-            SourceKind::RegistryHklmRunOnce => "Реестр HKLM\\RunOnce",
-            SourceKind::RegistryWow64Run => "Реестр WOW64\\Run",
-            SourceKind::RegistryWow64RunOnce => "Реестр WOW64\\RunOnce",
-            SourceKind::StartupFolderUser => "Папка автозагрузки (Текущий)",
-            SourceKind::StartupFolderAllUsers => "Папка автозагрузки (Все)",
-            SourceKind::ScheduledTask => "Планировщик задач",
+            SourceKind::RegistryHkcuRun => "Registry HKCU\\Run",
+            SourceKind::RegistryHkcuRunOnce => "Registry HKCU\\RunOnce",
+            SourceKind::RegistryHklmRun => "Registry HKLM\\Run",
+            SourceKind::RegistryHklmRunOnce => "Registry HKLM\\RunOnce",
+            SourceKind::RegistryWow64Run => "Registry WOW64\\Run",
+            SourceKind::RegistryWow64RunOnce => "Registry WOW64\\RunOnce",
+            SourceKind::StartupFolderUser => "Startup Folder (Current User)",
+            SourceKind::StartupFolderAllUsers => "Startup Folder (All Users)",
+            SourceKind::ScheduledTask => "Task Scheduler",
         }
     }
 
@@ -69,6 +132,16 @@ impl SourceKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CriticalKey {
+    SecurityHealth,
+    Ctfmon,
+    WindowsDefender,
+    AudioDriver,
+    SelfEntry,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EntryStatus {
     /// Approved in whitelist and permitted to start with Windows.
@@ -97,8 +170,11 @@ pub struct StartupEntry {
     pub status: EntryStatus,
     pub present_in_system: bool,
     pub quarantine_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub critical_key: Option<CriticalKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub critical_hint: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub critical_badge: Option<String>,
     #[serde(default)]
     pub reg_value_type: Option<String>,
@@ -145,42 +221,27 @@ pub fn compute_entry_id(source: &SourceKind, location: &str, name: &str) -> Stri
     digest.iter().take(12).map(|b| format!("{:02x}", b)).collect()
 }
 
-/// Non-blocking informational hint (short badge label + full tooltip) for well-known components.
-pub fn detect_critical_hint(name: &str, command: &str) -> Option<(String, String)> {
+/// Language-independent classifier for well-known system/security startup components.
+pub fn detect_critical_key(name: &str, command: &str) -> Option<CriticalKey> {
     let n = name.to_lowercase();
     let c = command.to_lowercase();
 
     if n.contains("securityhealth") || c.contains("securityhealthsystray.exe") {
-        return Some((
-            "Системный компонент".to_string(),
-            "Иконка и уведомления Безопасности Windows".to_string(),
-        ));
+        return Some(CriticalKey::SecurityHealth);
     }
     if n.contains("ctfmon") || c.contains("ctfmon.exe") {
-        return Some((
-            "Системный компонент".to_string(),
-            "Языковая панель и переключение раскладок".to_string(),
-        ));
+        return Some(CriticalKey::Ctfmon);
     }
     if c.contains("windefend") || c.contains("msmpeng") {
-        return Some((
-            "Системный компонент".to_string(),
-            "Защитник Windows".to_string(),
-        ));
+        return Some(CriticalKey::WindowsDefender);
     }
     if c.contains("\\windows\\system32\\")
         && (n.contains("audio") || c.contains("rtkaud") || c.contains("realtek"))
     {
-        return Some((
-            "Драйвер звука".to_string(),
-            "Отключение может убрать панель управления аудио".to_string(),
-        ));
+        return Some(CriticalKey::AudioDriver);
     }
     if n.contains("autorunguard") || c.contains("autorun-guard") || c.contains("autorunguard") {
-        return Some((
-            "AutorunGuard".to_string(),
-            "Собственная запись AutorunGuard".to_string(),
-        ));
+        return Some(CriticalKey::SelfEntry);
     }
     None
 }
@@ -192,16 +253,33 @@ pub struct GuardEvent {
     pub action: String,
     pub entry_name: String,
     pub details: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_name_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<BTreeMap<String, String>>,
 }
 
 impl GuardEvent {
-    pub fn new(level: &str, action: &str, entry_name: &str, details: impl Into<String>) -> Self {
+    pub fn structured(
+        level: &str,
+        kind: &str,
+        action: impl Into<String>,
+        entry_name: impl Into<String>,
+        entry_name_key: Option<&str>,
+        details: impl Into<String>,
+        params: Option<BTreeMap<String, String>>,
+    ) -> Self {
         Self {
             timestamp: Utc::now().to_rfc3339(),
             level: level.to_string(),
-            action: action.to_string(),
-            entry_name: entry_name.to_string(),
+            action: action.into(),
+            entry_name: entry_name.into(),
             details: details.into(),
+            kind: Some(kind.to_string()),
+            entry_name_key: entry_name_key.map(|s| s.to_string()),
+            params,
         }
     }
 }
@@ -213,6 +291,8 @@ pub struct GuardSettings {
     pub poll_interval_secs: u64,
     pub scan_scheduled_tasks: bool,
     pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 impl Default for GuardSettings {
@@ -223,6 +303,7 @@ impl Default for GuardSettings {
             poll_interval_secs: 2,
             scan_scheduled_tasks: true,
             minimize_to_tray: true,
+            language: None,
         }
     }
 }
@@ -261,6 +342,7 @@ pub struct UiSnapshot {
     pub self_autostart: bool,
     pub initialized: bool,
     pub data_dir: String,
+    pub active_locale: String,
     pub settings: GuardSettings,
     pub entries: Vec<StartupEntry>,
     pub events: Vec<GuardEvent>,

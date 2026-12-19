@@ -1,11 +1,14 @@
 const invoke = window.__TAURI__.core.invoke;
 const listen = window.__TAURI__.event.listen;
+const I18N = window.I18N;
 
 let snapshot = null;
 let currentTab = "all";
 let searchQuery = "";
 let sourceFilter = "all";
 let pendingDeleteId = null;
+let isScanning = false;
+let i18nReady = false;
 
 const el = {
   adminBadge: document.getElementById("adminBadge"),
@@ -21,13 +24,12 @@ const el = {
   statTotal: document.getElementById("statTotal"),
 
   alertBanner: document.getElementById("alertBanner"),
-  alertBannerCount: document.getElementById("alertBannerCount"),
+  alertBannerText: document.getElementById("alertBannerText"),
   btnOpenQuarantine: document.getElementById("btnOpenQuarantine"),
   quarantineTabCount: document.getElementById("quarantineTabCount"),
 
   entryFilters: document.getElementById("entryFilters"),
   btnCleanupMissing: document.getElementById("btnCleanupMissing"),
-  missingCount: document.getElementById("missingCount"),
   searchInput: document.getElementById("searchInput"),
   sourceFilter: document.getElementById("sourceFilter"),
 
@@ -37,6 +39,7 @@ const el = {
   entriesContainer: document.getElementById("entriesContainer"),
   eventsContainer: document.getElementById("eventsContainer"),
 
+  settingLanguage: document.getElementById("settingLanguage"),
   setAutoBlock: document.getElementById("setAutoBlock"),
   setScanTasks: document.getElementById("setScanTasks"),
   setMinimizeTray: document.getElementById("setMinimizeTray"),
@@ -70,20 +73,59 @@ function shortHash(hash) {
   return hash.length > 12 ? `${hash.slice(0, 12)}…` : hash;
 }
 
-function formatTime(iso) {
-  if (!iso) return "";
-  try {
-    const d = new Date(iso);
-    return d.toLocaleString("ru-RU", {
-      day: "2-digit",
-      month: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    });
-  } catch {
-    return iso;
+function getSourceLabel(item) {
+  if (item.source) {
+    return I18N.t(`source.${item.source}`);
   }
+  return item.source_label || "";
+}
+
+function getCriticalInfo(entry) {
+  if (!entry.critical_key) {
+    return null;
+  }
+  return {
+    badge: I18N.t(`critical.${entry.critical_key}.badge`),
+    hint: I18N.t(`critical.${entry.critical_key}.hint`),
+  };
+}
+
+function resolveEvent(ev) {
+  if (ev.kind) {
+    const rawParams = ev.params && typeof ev.params === "object" ? ev.params : {};
+    const resolvedParams = { ...rawParams };
+    if (typeof rawParams.source_key === "string" && rawParams.source_key) {
+      resolvedParams.source = I18N.t(`source.${rawParams.source_key}`);
+    }
+    const action = I18N.t(`event.${ev.kind}.action`, resolvedParams);
+    const details = I18N.t(`event.${ev.kind}.details`, resolvedParams);
+    const entryName = ev.entry_name_key
+      ? I18N.t(`event.actor.${ev.entry_name_key}`)
+      : ev.entry_name || "";
+    return { action, entryName, details };
+  }
+  return {
+    action: ev.action || "",
+    entryName: ev.entry_name || "",
+    details: ev.details || "",
+  };
+}
+
+function populateLanguageSelect() {
+  const locales = I18N.getLocales();
+  el.settingLanguage.replaceChildren();
+  for (const loc of locales) {
+    const opt = document.createElement("option");
+    opt.value = loc.code;
+    opt.textContent = loc.is_complete
+      ? loc.native_name
+      : I18N.t("settings.language_incomplete", {
+          name: loc.native_name,
+          percent: loc.completeness,
+        });
+    el.settingLanguage.appendChild(opt);
+  }
+  el.settingLanguage.value = (snapshot && snapshot.active_locale) || I18N.getLocale();
 }
 
 function showToast(message, type = "info") {
@@ -96,10 +138,11 @@ function showToast(message, type = "info") {
 
 function openDeleteConfirm(entry) {
   pendingDeleteId = entry.id;
-  el.confirmTitle.textContent = `Удалить «${entry.name}» навсегда?`;
-  el.confirmBody.textContent = `Запись будет безвозвратно удалена из системы (${entry.location}), из Whitelist и из карантина.`;
-  if (entry.critical_hint) {
-    el.confirmWarning.textContent = `Внимание: ${entry.critical_hint}`;
+  el.confirmTitle.textContent = I18N.t("modal.delete_title", { name: entry.name });
+  el.confirmBody.textContent = I18N.t("modal.delete_body", { location: entry.location });
+  const critical = getCriticalInfo(entry);
+  if (critical) {
+    el.confirmWarning.textContent = I18N.t("modal.delete_warning", { hint: critical.hint });
     el.confirmWarning.classList.remove("hidden");
   } else {
     el.confirmWarning.classList.add("hidden");
@@ -132,16 +175,16 @@ function statusBadge(status, presentInSystem) {
   switch (status) {
     case "Allowed":
       return presentInSystem
-        ? `<span class="badge badge-ok">Whitelist</span>`
-        : `<span class="badge badge-muted">Whitelist (нет в системе)</span>`;
+        ? `<span class="badge badge-ok">${escapeHtml(I18N.t("status.allowed"))}</span>`
+        : `<span class="badge badge-muted">${escapeHtml(I18N.t("status.allowed_missing"))}</span>`;
     case "Disabled":
-      return `<span class="badge badge-muted">Отключено</span>`;
+      return `<span class="badge badge-muted">${escapeHtml(I18N.t("status.disabled"))}</span>`;
     case "Blocked":
-      return `<span class="badge badge-danger">Заблокировано</span>`;
+      return `<span class="badge badge-danger">${escapeHtml(I18N.t("status.blocked"))}</span>`;
     case "Pending":
-      return `<span class="badge badge-warn">Ожидает решения</span>`;
+      return `<span class="badge badge-warn">${escapeHtml(I18N.t("status.pending"))}</span>`;
     case "Tampered":
-      return `<span class="badge badge-danger">Подмена!</span>`;
+      return `<span class="badge badge-danger">${escapeHtml(I18N.t("status.tampered"))}</span>`;
     default:
       return `<span class="badge badge-muted">${escapeHtml(status)}</span>`;
   }
@@ -163,7 +206,7 @@ function renderEntries() {
     if (sourceFilter !== "all" && item.source_category !== sourceFilter) return false;
 
     if (q) {
-      const hay = `${item.name} ${item.command} ${item.location} ${item.source_label}`.toLowerCase();
+      const hay = `${item.name} ${item.command} ${item.location} ${getSourceLabel(item)}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -174,24 +217,44 @@ function renderEntries() {
   filtered.sort((a, b) => {
     const r = (rank[a.status] ?? 9) - (rank[b.status] ?? 9);
     if (r !== 0) return r;
-    return a.name.localeCompare(b.name, "ru");
+    return I18N.compareStrings(a.name, b.name);
   });
 
   if (filtered.length === 0) {
-    el.entriesContainer.innerHTML = `<div class="empty-state">Записей по текущему фильтру нет.</div>`;
+    el.entriesContainer.innerHTML = `<div class="empty-state">${escapeHtml(I18N.t("empty.entries"))}</div>`;
     return;
   }
+
+  const labelNoCommand = I18N.t("card.no_command");
+  const labelCopy = I18N.t("action.copy");
+  const labelCopyTip = I18N.t("action.copy_tooltip");
+  const labelReveal = I18N.t("action.reveal");
+  const labelRevealTip = I18N.t("action.reveal_tooltip");
+  const labelUac = I18N.t("card.uac_badge");
+  const labelUacTip = I18N.t("card.uac_tooltip");
+  const labelTamperOld = I18N.t("card.tamper_old");
+  const labelTamperNew = I18N.t("card.tamper_new");
+  const labelTamperFile = I18N.t("card.tamper_file");
+  const labelRestoreOrig = I18N.t("action.restore_original");
+  const labelAcceptNew = I18N.t("action.accept_new");
+  const labelAllow = I18N.t("action.allow");
+  const labelBlock = I18N.t("action.block");
+  const labelDelete = I18N.t("action.delete");
+  const labelDeleteForeverTip = I18N.t("action.delete_forever_tooltip");
+  const labelDeleteTip = I18N.t("action.delete_tooltip");
+  const labelToggleDisable = I18N.t("card.toggle_disable_tooltip");
+  const labelToggleEnable = I18N.t("card.toggle_enable_tooltip");
 
   el.entriesContainer.innerHTML = filtered
     .map((item) => {
       const statusClass = `status-${item.status.toLowerCase()}`;
-      const badgeLabel = item.critical_badge || "Системный компонент";
-      const hintHtml = item.critical_hint
-        ? `<span class="hint-tag" title="${escapeHtml(item.critical_hint)}">${escapeHtml(badgeLabel)}</span>`
+      const critical = getCriticalInfo(item);
+      const hintHtml = critical
+        ? `<span class="hint-tag" title="${escapeHtml(critical.hint)}">${escapeHtml(critical.badge)}</span>`
         : "";
       const adminNeedHtml =
         item.requires_admin && !snapshot.is_admin
-          ? `<span class="source-tag" title="Для изменения этой записи нужны права администратора">UAC</span>`
+          ? `<span class="source-tag" title="${escapeHtml(labelUacTip)}">${escapeHtml(labelUac)}</span>`
           : "";
 
       let diffHtml = "";
@@ -199,14 +262,14 @@ function renderEntries() {
         if (item.original_command) {
           diffHtml = `
             <div class="tamper-diff">
-              <div><strong>Было:</strong> ${escapeHtml(item.original_command)}</div>
-              <div><strong>Стало:</strong> ${escapeHtml(item.command)}</div>
+              <div><strong>${escapeHtml(labelTamperOld)}</strong> ${escapeHtml(item.original_command)}</div>
+              <div><strong>${escapeHtml(labelTamperNew)}</strong> ${escapeHtml(item.command)}</div>
             </div>
           `;
         } else if (item.original_content_hash) {
           diffHtml = `
             <div class="tamper-diff">
-              <div><strong>Файл изменён (SHA-256):</strong> ${escapeHtml(shortHash(item.original_content_hash))} → ${escapeHtml(shortHash(item.content_hash))}</div>
+              <div><strong>${escapeHtml(labelTamperFile)}</strong> ${escapeHtml(shortHash(item.original_content_hash))} → ${escapeHtml(shortHash(item.content_hash))}</div>
             </div>
           `;
         }
@@ -216,32 +279,32 @@ function renderEntries() {
       if (item.status === "Tampered") {
         const restoreBtn =
           item.can_restore_original && item.original_command
-            ? `<button class="btn btn-success btn-sm" data-action="restore-tampered" data-id="${escapeHtml(item.id)}">Вернуть оригинал</button>`
+            ? `<button class="btn btn-success btn-sm" data-action="restore-tampered" data-id="${escapeHtml(item.id)}">${escapeHtml(labelRestoreOrig)}</button>`
             : "";
         actionsHtml = `
           ${restoreBtn}
-          <button class="btn btn-amber btn-sm" data-action="accept-tampered" data-id="${escapeHtml(item.id)}">Принять новое</button>
-          <button class="btn btn-ghost btn-sm" data-action="delete" data-id="${escapeHtml(item.id)}" title="Удалить запись навсегда">✕</button>
+          <button class="btn btn-amber btn-sm" data-action="accept-tampered" data-id="${escapeHtml(item.id)}">${escapeHtml(labelAcceptNew)}</button>
+          <button class="btn btn-ghost btn-sm" data-action="delete" data-id="${escapeHtml(item.id)}" title="${escapeHtml(labelDeleteForeverTip)}">✕</button>
         `;
       } else if (item.status === "Pending") {
         actionsHtml = `
-          <button class="btn btn-success btn-sm" data-action="allow" data-id="${escapeHtml(item.id)}">Разрешить</button>
-          <button class="btn btn-amber btn-sm" data-action="block" data-id="${escapeHtml(item.id)}">Заблокировать</button>
-          <button class="btn btn-danger btn-sm" data-action="delete" data-id="${escapeHtml(item.id)}">Удалить</button>
+          <button class="btn btn-success btn-sm" data-action="allow" data-id="${escapeHtml(item.id)}">${escapeHtml(labelAllow)}</button>
+          <button class="btn btn-amber btn-sm" data-action="block" data-id="${escapeHtml(item.id)}">${escapeHtml(labelBlock)}</button>
+          <button class="btn btn-danger btn-sm" data-action="delete" data-id="${escapeHtml(item.id)}">${escapeHtml(labelDelete)}</button>
         `;
       } else if (item.status === "Blocked") {
         actionsHtml = `
-          <button class="btn btn-success btn-sm" data-action="allow" data-id="${escapeHtml(item.id)}">Разрешить</button>
-          <button class="btn btn-danger btn-sm" data-action="delete" data-id="${escapeHtml(item.id)}">Удалить</button>
+          <button class="btn btn-success btn-sm" data-action="allow" data-id="${escapeHtml(item.id)}">${escapeHtml(labelAllow)}</button>
+          <button class="btn btn-danger btn-sm" data-action="delete" data-id="${escapeHtml(item.id)}">${escapeHtml(labelDelete)}</button>
         `;
       } else {
         const checked = item.status === "Allowed" ? "checked" : "";
         actionsHtml = `
-          <label class="switch" title="${checked ? "Отключить автозапуск" : "Вернуть в Whitelist"}">
+          <label class="switch" title="${escapeHtml(checked ? labelToggleDisable : labelToggleEnable)}">
             <input type="checkbox" data-action="toggle" data-id="${escapeHtml(item.id)}" ${checked} />
             <span class="slider"></span>
           </label>
-          <button class="btn btn-ghost btn-sm" data-action="delete" data-id="${escapeHtml(item.id)}" title="Удалить из списка и системы">✕</button>
+          <button class="btn btn-ghost btn-sm" data-action="delete" data-id="${escapeHtml(item.id)}" title="${escapeHtml(labelDeleteTip)}">✕</button>
         `;
       }
 
@@ -251,15 +314,15 @@ function renderEntries() {
             <div class="entry-top">
               <span class="entry-name">${escapeHtml(item.name)}</span>
               ${statusBadge(item.status, item.present_in_system)}
-              <span class="source-tag">${escapeHtml(item.source_label)}</span>
+              <span class="source-tag">${escapeHtml(getSourceLabel(item))}</span>
               ${adminNeedHtml}
               ${hintHtml}
             </div>
             <div class="entry-command-row">
-              <div class="entry-command">${escapeHtml(item.command || "(нет команды)")}</div>
+              <div class="entry-command">${escapeHtml(item.command || labelNoCommand)}</div>
               <div class="entry-meta-actions">
-                <button class="mini-btn" data-action="copy" data-copy="${escapeHtml(item.command)}" title="Скопировать команду">Копировать</button>
-                <button class="mini-btn" data-action="reveal" data-id="${escapeHtml(item.id)}" title="Показать файл в Проводнике">Папка</button>
+                <button class="mini-btn" data-action="copy" data-copy="${escapeHtml(item.command)}" title="${escapeHtml(labelCopyTip)}">${escapeHtml(labelCopy)}</button>
+                <button class="mini-btn" data-action="reveal" data-id="${escapeHtml(item.id)}" title="${escapeHtml(labelRevealTip)}">${escapeHtml(labelReveal)}</button>
               </div>
             </div>
             <div class="entry-location">${escapeHtml(item.location)}</div>
@@ -275,24 +338,27 @@ function renderEntries() {
 function renderEvents() {
   if (!snapshot) return;
   if (!snapshot.events.length) {
-    el.eventsContainer.innerHTML = `<div class="empty-state">Журнал событий пуст.</div>`;
+    el.eventsContainer.innerHTML = `<div class="empty-state">${escapeHtml(I18N.t("empty.events"))}</div>`;
     return;
   }
 
   el.eventsContainer.innerHTML = snapshot.events
     .map((ev) => {
+      const levelLower = String(ev.level || "info").toLowerCase();
       const badgeClass =
-        ev.level === "block" || ev.level === "error"
+        levelLower === "block" || levelLower === "error"
           ? "badge-danger"
-          : ev.level === "warn"
+          : levelLower === "warn"
             ? "badge-warn"
             : "badge-ok";
+      const levelLabel = I18N.t(`level.${levelLower}`);
+      const resolved = resolveEvent(ev);
       return `
         <div class="event-row">
-          <span class="event-time">${escapeHtml(formatTime(ev.timestamp))}</span>
-          <span class="badge ${badgeClass}">${escapeHtml(ev.level.toUpperCase())}</span>
-          <strong>${escapeHtml(ev.action)} (${escapeHtml(ev.entry_name)})</strong>
-          <span class="event-details">${escapeHtml(ev.details)}</span>
+          <span class="event-time">${escapeHtml(I18N.formatDate(ev.timestamp))}</span>
+          <span class="badge ${badgeClass}">${escapeHtml(levelLabel)}</span>
+          <strong>${escapeHtml(resolved.action)} (${escapeHtml(resolved.entryName)})</strong>
+          <span class="event-details">${escapeHtml(resolved.details)}</span>
         </div>
       `;
     })
@@ -301,6 +367,7 @@ function renderEvents() {
 
 function renderSettings() {
   if (!snapshot) return;
+  el.settingLanguage.value = snapshot.active_locale || I18N.getLocale();
   el.setAutoBlock.checked = snapshot.settings.auto_block_new;
   el.setScanTasks.checked = snapshot.settings.scan_scheduled_tasks;
   el.setMinimizeTray.checked = snapshot.settings.minimize_to_tray;
@@ -312,15 +379,15 @@ function renderSettings() {
 }
 
 function render() {
-  if (!snapshot) return;
+  if (!snapshot || !i18nReady) return;
 
   // Admin status
   if (snapshot.is_admin) {
-    el.adminBadge.textContent = "Администратор";
+    el.adminBadge.textContent = I18N.t("header.admin");
     el.adminBadge.className = "badge badge-ok";
     el.btnElevate.classList.add("hidden");
   } else {
-    el.adminBadge.textContent = "Обычные права";
+    el.adminBadge.textContent = I18N.t("header.standard_user");
     el.adminBadge.className = "badge badge-warn";
     el.btnElevate.classList.remove("hidden");
   }
@@ -328,8 +395,11 @@ function render() {
   // Guard status
   const active = snapshot.settings.guard_enabled;
   el.toggleGuardMaster.checked = active;
-  el.guardLabel.textContent = active ? "Охрана активна" : "На паузе";
+  el.guardLabel.textContent = active ? I18N.t("header.guard_active") : I18N.t("header.guard_paused");
   el.guardDot.classList.toggle("paused", !active);
+
+  // Scan button label
+  el.btnRescan.textContent = isScanning ? I18N.t("header.scanning") : I18N.t("header.scan");
 
   // Stats
   const quarantineCount =
@@ -341,12 +411,12 @@ function render() {
 
   // Missing allowed cleanup button
   const missing = snapshot.stats.missing_allowed || 0;
-  el.missingCount.textContent = missing;
+  el.btnCleanupMissing.textContent = I18N.t("filter.cleanup_missing", { count: missing });
   el.btnCleanupMissing.classList.toggle("hidden", missing === 0);
 
   // Quarantine banner & tab counter
   el.alertBanner.classList.toggle("hidden", quarantineCount === 0);
-  el.alertBannerCount.textContent = quarantineCount;
+  el.alertBannerText.textContent = I18N.t("banner.body", { count: quarantineCount });
   el.quarantineTabCount.textContent = quarantineCount;
   el.quarantineTabCount.classList.toggle("hidden", quarantineCount === 0);
 
@@ -364,7 +434,7 @@ async function refreshSnapshot() {
     snapshot = await invoke("get_snapshot");
     render();
   } catch (err) {
-    showToast(`Ошибка загрузки состояния: ${err}`, "block");
+    showToast(I18N.t("toast.load_error", { error: I18N.formatError(err) }), "block");
   }
 }
 
@@ -373,20 +443,22 @@ async function saveCurrentSettings(silent = false) {
   const poll = Math.max(1, Math.min(60, Number(el.setPollInterval.value) || 2));
   el.setPollInterval.value = poll;
   const updated = {
+    ...snapshot.settings,
     guard_enabled: snapshot.settings.guard_enabled,
     auto_block_new: el.setAutoBlock.checked,
     scan_scheduled_tasks: el.setScanTasks.checked,
     minimize_to_tray: el.setMinimizeTray.checked,
     poll_interval_secs: poll,
+    language: snapshot.settings.language,
   };
   try {
     snapshot = await invoke("update_settings", { settings: updated });
     render();
     if (!silent) {
-      showToast("Настройки сохранены", "ok");
+      showToast(I18N.t("toast.save_ok"), "ok");
     }
   } catch (err) {
-    showToast(`Ошибка сохранения: ${err}`, "block");
+    showToast(I18N.t("toast.save_error", { error: I18N.formatError(err) }), "block");
     await refreshSnapshot();
   }
 }
@@ -406,9 +478,9 @@ el.btnCleanupMissing.addEventListener("click", async () => {
   try {
     snapshot = await invoke("cleanup_missing_entries");
     render();
-    showToast("Отсутствующие записи очищены из Whitelist", "ok");
+    showToast(I18N.t("toast.cleanup_ok"), "ok");
   } catch (err) {
-    showToast(String(err), "block");
+    showToast(I18N.formatError(err), "block");
   }
 });
 
@@ -423,17 +495,19 @@ el.sourceFilter.addEventListener("change", (e) => {
 });
 
 el.btnRescan.addEventListener("click", async () => {
+  isScanning = true;
   el.btnRescan.disabled = true;
-  el.btnRescan.textContent = "Сканирую...";
+  el.btnRescan.textContent = I18N.t("header.scanning");
   try {
     snapshot = await invoke("rescan_now");
     render();
-    showToast("Сканирование автозапуска завершено", "ok");
+    showToast(I18N.t("toast.scan_ok"), "ok");
   } catch (err) {
-    showToast(`Ошибка сканирования: ${err}`, "block");
+    showToast(I18N.t("toast.scan_error", { error: I18N.formatError(err) }), "block");
   } finally {
+    isScanning = false;
     el.btnRescan.disabled = false;
-    el.btnRescan.textContent = "Сканировать";
+    el.btnRescan.textContent = I18N.t("header.scan");
   }
 });
 
@@ -444,11 +518,11 @@ el.toggleGuardMaster.addEventListener("change", async (e) => {
     snapshot = await invoke("update_settings", { settings: updated });
     render();
     showToast(
-      e.target.checked ? "Охрана автозапуска включена" : "Охрана поставлена на паузу",
+      e.target.checked ? I18N.t("toast.guard_enabled") : I18N.t("toast.guard_paused"),
       e.target.checked ? "ok" : "warn"
     );
   } catch (err) {
-    showToast(`Не удалось обновить статус: ${err}`, "block");
+    showToast(I18N.t("toast.guard_error", { error: I18N.formatError(err) }), "block");
     await refreshSnapshot();
   }
 });
@@ -457,7 +531,7 @@ el.btnElevate.addEventListener("click", async () => {
   try {
     await invoke("relaunch_as_admin");
   } catch (err) {
-    showToast(String(err), "warn");
+    showToast(I18N.formatError(err), "warn");
   }
 });
 
@@ -469,7 +543,7 @@ el.entriesContainer.addEventListener("click", async (e) => {
   if (action === "copy") {
     const text = btn.dataset.copy;
     if (text && navigator.clipboard) {
-      navigator.clipboard.writeText(text).then(() => showToast("Команда скопирована", "ok"));
+      navigator.clipboard.writeText(text).then(() => showToast(I18N.t("toast.command_copied"), "ok"));
     }
     return;
   }
@@ -478,7 +552,7 @@ el.entriesContainer.addEventListener("click", async (e) => {
     try {
       await invoke("open_entry_location", { id });
     } catch (err) {
-      showToast(String(err), "warn");
+      showToast(I18N.formatError(err), "warn");
     }
     return;
   }
@@ -494,20 +568,20 @@ el.entriesContainer.addEventListener("click", async (e) => {
   try {
     if (action === "allow") {
       snapshot = await invoke("allow_entry", { id });
-      showToast("Запись добавлена в Whitelist и восстановлена", "ok");
+      showToast(I18N.t("toast.entry_allowed"), "ok");
     } else if (action === "block") {
       snapshot = await invoke("block_entry", { id });
-      showToast("Запись заблокирована и помещена в карантин", "warn");
+      showToast(I18N.t("toast.entry_blocked"), "warn");
     } else if (action === "accept-tampered") {
       snapshot = await invoke("accept_tampered", { id });
-      showToast("Новая команда принята в Whitelist", "ok");
+      showToast(I18N.t("toast.tamper_accepted"), "ok");
     } else if (action === "restore-tampered") {
       snapshot = await invoke("restore_tampered", { id });
-      showToast("Оригинальная команда восстановлена", "ok");
+      showToast(I18N.t("toast.tamper_restored"), "ok");
     }
     render();
   } catch (err) {
-    showToast(String(err), "block");
+    showToast(I18N.formatError(err), "block");
     await refreshSnapshot();
   }
 });
@@ -533,9 +607,9 @@ el.btnConfirmOk.addEventListener("click", async () => {
   try {
     snapshot = await invoke("delete_entry", { id });
     render();
-    showToast("Запись удалена навсегда", "warn");
+    showToast(I18N.t("toast.entry_deleted"), "warn");
   } catch (err) {
-    showToast(String(err), "block");
+    showToast(I18N.formatError(err), "block");
     await refreshSnapshot();
   }
 });
@@ -547,14 +621,14 @@ el.entriesContainer.addEventListener("change", async (e) => {
   try {
     if (input.checked) {
       snapshot = await invoke("allow_entry", { id });
-      showToast("Автозапуск включён (Whitelist)", "ok");
+      showToast(I18N.t("toast.entry_enabled"), "ok");
     } else {
       snapshot = await invoke("disable_entry", { id });
-      showToast("Автозапуск отключён (сохранён в резерве)", "warn");
+      showToast(I18N.t("toast.entry_disabled"), "warn");
     }
     render();
   } catch (err) {
-    showToast(String(err), "block");
+    showToast(I18N.formatError(err), "block");
     await refreshSnapshot();
   }
 });
@@ -563,9 +637,34 @@ el.btnClearEvents.addEventListener("click", async () => {
   try {
     snapshot = await invoke("clear_events");
     render();
-    showToast("Журнал очищен", "ok");
+    showToast(I18N.t("toast.events_cleared"), "ok");
   } catch (err) {
-    showToast(String(err), "block");
+    showToast(I18N.formatError(err), "block");
+  }
+});
+
+// Language selector
+el.settingLanguage.addEventListener("change", async (e) => {
+  if (!snapshot) return;
+  const selectedCode = e.target.value;
+  const updated = { ...snapshot.settings, language: selectedCode };
+  try {
+    snapshot = await invoke("update_settings", { settings: updated });
+    const resolved = snapshot.active_locale || snapshot.settings.language || selectedCode;
+    await I18N.setLocale(resolved);
+    populateLanguageSelect();
+    render();
+    const activeInfo = I18N.getLocales().find((l) => l.code === resolved);
+    const langName = activeInfo ? activeInfo.native_name : resolved;
+    showToast(I18N.t("toast.language_changed", { language: langName }), "ok");
+  } catch (err) {
+    el.settingLanguage.value = I18N.getLocale();
+    showToast(I18N.formatError(err), "block");
+    try {
+      await refreshSnapshot();
+    } finally {
+      el.settingLanguage.value = I18N.getLocale();
+    }
   }
 });
 
@@ -581,12 +680,12 @@ el.setSelfAutostart.addEventListener("change", async (e) => {
     render();
     showToast(
       e.target.checked
-        ? "AutorunGuard добавлен в автозапуск"
-        : "AutorunGuard убран из автозапуска",
+        ? I18N.t("toast.self_autostart_enabled")
+        : I18N.t("toast.self_autostart_disabled"),
       "ok"
     );
   } catch (err) {
-    showToast(String(err), "block");
+    showToast(I18N.formatError(err), "block");
     await refreshSnapshot();
   }
 });
@@ -595,7 +694,7 @@ el.btnOpenDataDir.addEventListener("click", async () => {
   try {
     await invoke("open_data_folder");
   } catch (err) {
-    showToast(String(err), "warn");
+    showToast(I18N.formatError(err), "warn");
   }
 });
 
@@ -609,22 +708,55 @@ el.btnExportJson.addEventListener("click", async () => {
     a.download = "autorunguard-whitelist.json";
     a.click();
     URL.revokeObjectURL(url);
-    showToast("Whitelist экспортирован в JSON", "ok");
+    showToast(I18N.t("toast.export_ok"), "ok");
   } catch (err) {
-    showToast(String(err), "block");
+    showToast(I18N.formatError(err), "block");
   }
 });
 
-// Live backend events
-listen("state-updated", () => {
-  refreshSnapshot();
-});
+// Live backend events (bound only after i18n is ready)
+function bindBackendListeners() {
+  listen("state-updated", () => {
+    refreshSnapshot();
+  });
 
-listen("guard-alert", (event) => {
-  const payload = event.payload || {};
-  showToast(`${payload.title || "Охранник"}: ${payload.message || ""}`, payload.level || "block");
-  refreshSnapshot();
-});
+  listen("guard-alert", (event) => {
+    const payload = event.payload || {};
+    const title = payload.title || I18N.t("toast.alert_default_title");
+    showToast(`${title}: ${payload.message || ""}`, payload.level || "block");
+    refreshSnapshot();
+  });
+}
 
 // Initial load
-refreshSnapshot();
+async function bootstrap() {
+  let loadErr = null;
+  try {
+    snapshot = await invoke("get_snapshot");
+  } catch (err) {
+    loadErr = err;
+  }
+
+  try {
+    await I18N.init(snapshot?.active_locale);
+    i18nReady = true;
+    populateLanguageSelect();
+  } catch (i18nErr) {
+    console.error("Failed to initialize i18n:", i18nErr);
+    if (loadErr) {
+      showToast(`Failed to load state: ${I18N.formatError(loadErr)}`, "block");
+    }
+    return;
+  }
+
+  bindBackendListeners();
+
+  if (snapshot) {
+    render();
+  }
+  if (loadErr) {
+    showToast(I18N.t("toast.load_error", { error: I18N.formatError(loadErr) }), "block");
+  }
+}
+
+bootstrap();

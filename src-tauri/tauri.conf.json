@@ -11,7 +11,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "AutorunGuard — Whitelist автозапуска",
+        "title": "AutorunGuard — Autorun Whitelist",
         "width": 1140,
         "height": 740,
         "minWidth": 860,

@@ -368,6 +368,12 @@ body {
   text-align: center;
 }
 
+.select-language {
+  min-width: 190px;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
 /* Main Content */
 .content {
   flex: 1;
@@ -563,7 +569,7 @@ body {
 /* Events */
 .event-row {
   display: grid;
-  grid-template-columns: 145px 86px 190px 1fr;
+  grid-template-columns: 145px 96px minmax(190px, 230px) 1fr;
   gap: 10px;
   align-items: center;
   padding: 8px 12px;

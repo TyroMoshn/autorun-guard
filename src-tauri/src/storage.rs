@@ -1,4 +1,4 @@
-use crate::models::{AppStateData, GuardEvent};
+use crate::models::{detect_critical_key, params_map, AppError, AppStateData, GuardEvent};
 use crate::win_utils;
 use chrono::Utc;
 use directories::ProjectDirs;
@@ -43,12 +43,16 @@ impl StoragePaths {
         let content = match fs::read_to_string(&self.state_file) {
             Ok(c) => c,
             Err(err) => {
+                let err_str = err.to_string();
                 let mut fresh = AppStateData::default();
-                fresh.push_event(GuardEvent::new(
+                fresh.push_event(GuardEvent::structured(
                     "error",
-                    "Ошибка чтения whitelist.json",
-                    "Хранилище",
-                    format!("Не удалось прочитать файл базы: {err}"),
+                    "storage_read_error",
+                    "Failed to read whitelist.json",
+                    "Storage",
+                    Some("storage"),
+                    format!("Could not read state file: {err_str}"),
+                    Some(params_map([("error", err_str)])),
                 ));
                 return fresh;
             }
@@ -56,11 +60,14 @@ impl StoragePaths {
 
         match serde_json::from_str::<AppStateData>(&content) {
             Ok(mut state) => {
-                // Backfill computed fields for entries migrated from v0.1.0 whitelist.json
+                // Backfill computed fields for entries migrated from earlier whitelist.json versions.
                 for entry in &mut state.entries {
                     entry.can_restore_original = entry.source.supports_command_restore();
-                    if entry.critical_badge.is_none() && entry.critical_hint.is_some() {
-                        entry.critical_badge = Some("Системный компонент".to_string());
+                    entry.source_label = entry.source.label().to_string();
+                    entry.critical_badge = None;
+                    entry.critical_hint = None;
+                    if entry.critical_key.is_none() {
+                        entry.critical_key = detect_critical_key(&entry.name, &entry.command);
                     }
                 }
                 state
@@ -70,29 +77,45 @@ impl StoragePaths {
                 let backup_name = format!("whitelist.json.corrupted.{ts}");
                 let backup_path = self.data_dir.join(&backup_name);
                 let _ = fs::copy(&self.state_file, &backup_path);
+                let err_str = err.to_string();
 
                 let mut fresh = AppStateData::default();
-                fresh.push_event(GuardEvent::new(
+                fresh.push_event(GuardEvent::structured(
                     "error",
-                    "Повреждён whitelist.json — создан бэкап",
-                    "Хранилище",
+                    "storage_corrupted_backup",
+                    "Corrupted whitelist.json — backup created",
+                    "Storage",
+                    Some("storage"),
                     format!(
-                        "Файл базы не удалось разобрать ({err}). Резервная копия сохранена как {backup_name}."
+                        "Failed to parse state file ({err_str}). Backup saved as {backup_name}."
                     ),
+                    Some(params_map([("error", err_str), ("backup", backup_name)])),
                 ));
                 fresh
             }
         }
     }
 
-    pub fn save(&self, state: &AppStateData) -> Result<(), String> {
+    pub fn save(&self, state: &AppStateData) -> Result<(), AppError> {
         let _ = fs::create_dir_all(&self.data_dir);
-        let serialized = serde_json::to_string_pretty(state)
-            .map_err(|e| format!("Ошибка сериализации whitelist.json: {e}"))?;
+        let serialized = serde_json::to_string_pretty(state).map_err(|e| {
+            let detail = e.to_string();
+            AppError::with_params(
+                "storage_serialize_failed",
+                format!("Failed to serialize whitelist.json: {detail}"),
+                params_map([("detail", detail)]),
+            )
+        })?;
 
         let tmp_path = self.data_dir.join("whitelist.json.tmp");
-        fs::write(&tmp_path, serialized)
-            .map_err(|e| format!("Ошибка записи временного файла: {e}"))?;
+        fs::write(&tmp_path, serialized).map_err(|e| {
+            let detail = e.to_string();
+            AppError::with_params(
+                "storage_write_failed",
+                format!("Failed to write temporary file: {detail}"),
+                params_map([("detail", detail)]),
+            )
+        })?;
 
         win_utils::atomic_replace_file(&tmp_path, &self.state_file)
     }

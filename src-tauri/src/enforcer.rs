@@ -1,4 +1,4 @@
-use crate::models::{ScannedEntry, SourceKind, StartupEntry};
+use crate::models::{params_map, AppError, ScannedEntry, SourceKind, StartupEntry};
 use std::path::Path;
 
 pub const SELF_AUTORUN_NAME: &str = "AutorunGuard";
@@ -9,7 +9,7 @@ pub const SELF_TASK_LOCATION: &str = r"\AutorunGuard";
 pub fn disable_or_quarantine(
     entry: &StartupEntry,
     quarantine_dir: &Path,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, AppError> {
     #[cfg(windows)]
     {
         match entry.source {
@@ -42,7 +42,7 @@ pub fn disable_or_quarantine(
 
 /// Permanently deletes an entry from Windows (registry value, startup file + quarantine artifact,
 /// or Scheduled Task via `schtasks /Delete`).
-pub fn delete_permanently(entry: &StartupEntry) -> Result<(), String> {
+pub fn delete_permanently(entry: &StartupEntry) -> Result<(), AppError> {
     #[cfg(windows)]
     {
         match entry.source {
@@ -58,7 +58,14 @@ pub fn delete_permanently(entry: &StartupEntry) -> Result<(), String> {
                 let active_path = Path::new(&entry.location);
                 if active_path.exists() {
                     std::fs::remove_file(active_path).map_err(|e| {
-                        format!("Не удалось удалить файл автозагрузки (нужны права админа?): {e}")
+                        let detail = e.to_string();
+                        AppError::with_params(
+                            "startup_file_delete_failed",
+                            format!(
+                                "Failed to delete startup file (administrator rights may be required): {detail}"
+                            ),
+                            params_map([("detail", detail)]),
+                        )
                     })?;
                 }
                 delete_quarantined_artifact(entry)?;
@@ -77,7 +84,7 @@ pub fn delete_permanently(entry: &StartupEntry) -> Result<(), String> {
 }
 
 /// Restores or re-enables a startup entry in Windows.
-pub fn enable_or_restore(entry: &StartupEntry) -> Result<(), String> {
+pub fn enable_or_restore(entry: &StartupEntry) -> Result<(), AppError> {
     #[cfg(windows)]
     {
         match entry.source {
@@ -107,12 +114,18 @@ pub fn enable_or_restore(entry: &StartupEntry) -> Result<(), String> {
 }
 
 /// Removes a quarantined startup folder file from disk if it exists.
-pub fn delete_quarantined_artifact(entry: &StartupEntry) -> Result<(), String> {
+pub fn delete_quarantined_artifact(entry: &StartupEntry) -> Result<(), AppError> {
     if let Some(qpath) = &entry.quarantine_path {
         let p = Path::new(qpath);
         if p.exists() {
-            std::fs::remove_file(p)
-                .map_err(|e| format!("Не удалось удалить файл из карантина: {e}"))?;
+            std::fs::remove_file(p).map_err(|e| {
+                let detail = e.to_string();
+                AppError::with_params(
+                    "quarantine_delete_failed",
+                    format!("Failed to delete quarantined file: {detail}"),
+                    params_map([("detail", detail)]),
+                )
+            })?;
         }
     }
     Ok(())
@@ -144,12 +157,18 @@ pub fn is_self_hkcu_autostart_enabled() -> bool {
 /// When running as Administrator and enabling, creates a HighestAvailable logon task
 /// in Task Scheduler so AutorunGuard restarts elevated without a UAC prompt.
 /// Otherwise falls back to `HKCU\...\Run`.
-pub fn set_self_autostart(enable: bool) -> Result<Option<ScannedEntry>, String> {
+pub fn set_self_autostart(enable: bool) -> Result<Option<ScannedEntry>, AppError> {
     #[cfg(windows)]
     {
         if enable {
-            let exe = crate::win_utils::current_exe_string()
-                .ok_or_else(|| "Не удалось определить путь к AutorunGuard.exe".to_string())?;
+            let exe = crate::win_utils::current_exe_string().ok_or_else(|| {
+                let detail = "Could not determine path to AutorunGuard.exe".to_string();
+                AppError::with_params(
+                    "self_exe_path_failed",
+                    detail.clone(),
+                    params_map([("detail", detail)]),
+                )
+            })?;
             let command = format!("\"{}\" --minimized", exe);
 
             if crate::win_utils::is_elevated() {
@@ -199,7 +218,7 @@ pub fn set_self_autostart(enable: bool) -> Result<Option<ScannedEntry>, String> 
 }
 
 #[cfg(windows)]
-fn registry_target(source: &SourceKind) -> Result<(winreg::HKEY, &'static str), String> {
+fn registry_target(source: &SourceKind) -> Result<(winreg::HKEY, &'static str), AppError> {
     use winreg::enums::*;
     match source {
         SourceKind::RegistryHkcuRun => Ok((
@@ -226,12 +245,19 @@ fn registry_target(source: &SourceKind) -> Result<(winreg::HKEY, &'static str), 
             HKEY_LOCAL_MACHINE,
             r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce",
         )),
-        _ => Err("Неверный тип источника для операции с реестром".to_string()),
+        _ => {
+            let detail = "Invalid source kind for registry operation".to_string();
+            Err(AppError::with_params(
+                "internal_error",
+                detail.clone(),
+                params_map([("detail", detail)]),
+            ))
+        }
     }
 }
 
 #[cfg(windows)]
-fn delete_registry_value(source: &SourceKind, value_name: &str) -> Result<(), String> {
+fn delete_registry_value(source: &SourceKind, value_name: &str) -> Result<(), AppError> {
     use std::io::ErrorKind;
     use winreg::enums::*;
     use winreg::RegKey;
@@ -242,9 +268,13 @@ fn delete_registry_value(source: &SourceKind, value_name: &str) -> Result<(), St
         Ok(k) => k,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => {
-            return Err(format!(
-                "Нет доступа к ветке реестра {} (запустите от имени администратора): {}",
-                subkey, e
+            let detail = e.to_string();
+            return Err(AppError::with_params(
+                "registry_access_denied",
+                format!(
+                    "Access denied to registry key {subkey} (run as administrator): {detail}"
+                ),
+                params_map([("subkey", subkey.to_string()), ("detail", detail)]),
             ));
         }
     };
@@ -252,7 +282,14 @@ fn delete_registry_value(source: &SourceKind, value_name: &str) -> Result<(), St
     match key.delete_value(value_name) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("Не удалось удалить значение '{}': {}", value_name, e)),
+        Err(e) => {
+            let detail = e.to_string();
+            Err(AppError::with_params(
+                "registry_delete_failed",
+                format!("Failed to delete registry value '{value_name}': {detail}"),
+                params_map([("name", value_name.to_string()), ("detail", detail)]),
+            ))
+        }
     }
 }
 
@@ -262,7 +299,7 @@ fn write_registry_value(
     value_name: &str,
     command: &str,
     reg_value_type: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use winreg::enums::RegType;
@@ -271,9 +308,13 @@ fn write_registry_value(
     let (hive, subkey) = registry_target(source)?;
     let root = RegKey::predef(hive);
     let (key, _) = root.create_subkey(subkey).map_err(|e| {
-        format!(
-            "Нет доступа для записи в реестр {} (запустите от имени администратора): {}",
-            subkey, e
+        let detail = e.to_string();
+        AppError::with_params(
+            "registry_write_denied",
+            format!(
+                "Write access denied to registry key {subkey} (run as administrator): {detail}"
+            ),
+            params_map([("subkey", subkey.to_string()), ("detail", detail)]),
         )
     })?;
 
@@ -290,16 +331,31 @@ fn write_registry_value(
             bytes,
             vtype: RegType::REG_EXPAND_SZ,
         };
-        key.set_raw_value(value_name, &raw)
-            .map_err(|e| format!("Не удалось записать REG_EXPAND_SZ '{}': {}", value_name, e))
+        key.set_raw_value(value_name, &raw).map_err(|e| {
+            let detail = e.to_string();
+            AppError::with_params(
+                "registry_write_failed",
+                format!("Failed to write REG_EXPAND_SZ value '{value_name}': {detail}"),
+                params_map([("name", value_name.to_string()), ("detail", detail)]),
+            )
+        })
     } else {
-        key.set_value(value_name, &command)
-            .map_err(|e| format!("Не удалось записать значение '{}': {}", value_name, e))
+        key.set_value(value_name, &command).map_err(|e| {
+            let detail = e.to_string();
+            AppError::with_params(
+                "registry_write_failed",
+                format!("Failed to write registry value '{value_name}': {detail}"),
+                params_map([("name", value_name.to_string()), ("detail", detail)]),
+            )
+        })
     }
 }
 
 #[cfg(windows)]
-fn quarantine_startup_file(entry: &StartupEntry, quarantine_dir: &Path) -> Result<String, String> {
+fn quarantine_startup_file(
+    entry: &StartupEntry,
+    quarantine_dir: &Path,
+) -> Result<String, AppError> {
     let src = Path::new(&entry.location);
     if !src.exists() {
         if let Some(existing_q) = &entry.quarantine_path {
@@ -307,7 +363,11 @@ fn quarantine_startup_file(entry: &StartupEntry, quarantine_dir: &Path) -> Resul
                 return Ok(existing_q.clone());
             }
         }
-        return Err(format!("Файл автозагрузки не найден: {}", entry.location));
+        return Err(AppError::with_params(
+            "startup_file_not_found",
+            format!("Startup file not found: {}", entry.location),
+            params_map([("path", entry.location.clone())]),
+        ));
     }
 
     let _ = std::fs::create_dir_all(quarantine_dir);
@@ -318,41 +378,68 @@ fn quarantine_startup_file(entry: &StartupEntry, quarantine_dir: &Path) -> Resul
     let dest = quarantine_dir.join(format!("{}_{}.quarantined", entry.id, safe_name));
 
     if std::fs::rename(src, &dest).is_err() {
-        std::fs::copy(src, &dest)
-            .map_err(|e| format!("Не удалось скопировать файл в карантин: {e}"))?;
-        std::fs::remove_file(src)
-            .map_err(|e| format!("Не удалось удалить исходный файл (нужны права админа?): {e}"))?;
+        std::fs::copy(src, &dest).map_err(|e| {
+            let detail = e.to_string();
+            AppError::with_params(
+                "quarantine_copy_failed",
+                format!("Failed to copy file to quarantine: {detail}"),
+                params_map([("detail", detail)]),
+            )
+        })?;
+        std::fs::remove_file(src).map_err(|e| {
+            let detail = e.to_string();
+            AppError::with_params(
+                "startup_file_delete_failed",
+                format!(
+                    "Failed to delete original startup file (administrator rights may be required): {detail}"
+                ),
+                params_map([("detail", detail)]),
+            )
+        })?;
     }
 
     Ok(dest.to_string_lossy().to_string())
 }
 
 #[cfg(windows)]
-fn restore_startup_file(entry: &StartupEntry) -> Result<(), String> {
+fn restore_startup_file(entry: &StartupEntry) -> Result<(), AppError> {
     let dest = Path::new(&entry.location);
     if dest.exists() {
         return Ok(());
     }
     let Some(qpath) = &entry.quarantine_path else {
-        return Err("Файл отсутствует в карантине — восстановление невозможно".to_string());
+        return Err(AppError::new(
+            "quarantine_missing",
+            "File is missing from quarantine — restore is unavailable",
+        ));
     };
     let src = Path::new(qpath);
     if !src.exists() {
-        return Err(format!("Файл карантина не найден: {}", qpath));
+        return Err(AppError::with_params(
+            "quarantine_file_not_found",
+            format!("Quarantined file not found: {qpath}"),
+            params_map([("path", qpath.clone())]),
+        ));
     }
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     if std::fs::rename(src, dest).is_err() {
-        std::fs::copy(src, dest)
-            .map_err(|e| format!("Не удалось восстановить файл из карантина: {e}"))?;
+        std::fs::copy(src, dest).map_err(|e| {
+            let detail = e.to_string();
+            AppError::with_params(
+                "quarantine_restore_failed",
+                format!("Failed to restore file from quarantine: {detail}"),
+                params_map([("detail", detail)]),
+            )
+        })?;
         let _ = std::fs::remove_file(src);
     }
     Ok(())
 }
 
 #[cfg(windows)]
-fn validate_task_name(task_full_name: &str) -> Result<(), String> {
+fn validate_task_name(task_full_name: &str) -> Result<(), AppError> {
     let trimmed = task_full_name.trim();
     if trimmed.is_empty()
         || !trimmed.starts_with('\\')
@@ -362,13 +449,18 @@ fn validate_task_name(task_full_name: &str) -> Result<(), String> {
         || trimmed.contains('\r')
         || trimmed.contains('\n')
     {
-        return Err(format!("Некорректное имя задачи планировщика: '{}'", task_full_name));
+        let detail = format!("Invalid scheduled task name: '{task_full_name}'");
+        return Err(AppError::with_params(
+            "internal_error",
+            detail.clone(),
+            params_map([("detail", detail)]),
+        ));
     }
     Ok(())
 }
 
 #[cfg(windows)]
-fn set_scheduled_task_enabled(task_full_name: &str, enable: bool) -> Result<(), String> {
+fn set_scheduled_task_enabled(task_full_name: &str, enable: bool) -> Result<(), AppError> {
     use crate::win_utils::{system32_exe, CREATE_NO_WINDOW};
     use std::os::windows::process::CommandExt;
     use std::process::Command;
@@ -380,22 +472,32 @@ fn set_scheduled_task_enabled(task_full_name: &str, enable: bool) -> Result<(), 
         .args(["/Change", "/TN", task_full_name, flag])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|e| format!("Не удалось запустить schtasks.exe: {e}"))?;
+        .map_err(|e| {
+            let detail = e.to_string();
+            AppError::with_params(
+                "schtasks_spawn_failed",
+                format!("Failed to launch schtasks.exe: {detail}"),
+                params_map([("detail", detail)]),
+            )
+        })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
-        return Err(format!(
-            "Ошибка schtasks для '{}' (могут требоваться права администратора): {}",
-            task_full_name, detail
+        return Err(AppError::with_params(
+            "schtasks_failed",
+            format!(
+                "schtasks failed for '{task_full_name}' (administrator rights may be required): {detail}"
+            ),
+            params_map([("task", task_full_name.to_string()), ("detail", detail)]),
         ));
     }
     Ok(())
 }
 
 #[cfg(windows)]
-fn delete_scheduled_task(task_full_name: &str) -> Result<(), String> {
+fn delete_scheduled_task(task_full_name: &str) -> Result<(), AppError> {
     use crate::win_utils::{system32_exe, CREATE_NO_WINDOW};
     use std::os::windows::process::CommandExt;
     use std::process::Command;
@@ -406,7 +508,14 @@ fn delete_scheduled_task(task_full_name: &str) -> Result<(), String> {
         .args(["/Delete", "/TN", task_full_name, "/F"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|e| format!("Не удалось запустить schtasks.exe: {e}"))?;
+        .map_err(|e| {
+            let detail = e.to_string();
+            AppError::with_params(
+                "schtasks_spawn_failed",
+                format!("Failed to launch schtasks.exe: {detail}"),
+                params_map([("detail", detail)]),
+            )
+        })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -417,16 +526,19 @@ fn delete_scheduled_task(task_full_name: &str) -> Result<(), String> {
         if lower.contains("cannot find") || lower.contains("не удается найти") || lower.contains("не удаётся найти") {
             return Ok(());
         }
-        return Err(format!(
-            "Не удалось удалить задачу '{}' (могут требоваться права администратора): {}",
-            task_full_name, detail
+        return Err(AppError::with_params(
+            "schtasks_delete_failed",
+            format!(
+                "Failed to delete scheduled task '{task_full_name}' (administrator rights may be required): {detail}"
+            ),
+            params_map([("task", task_full_name.to_string()), ("detail", detail)]),
         ));
     }
     Ok(())
 }
 
 #[cfg(windows)]
-fn create_elevated_self_task(command: &str) -> Result<(), String> {
+fn create_elevated_self_task(command: &str) -> Result<(), AppError> {
     use crate::win_utils::{system32_exe, CREATE_NO_WINDOW};
     use std::os::windows::process::CommandExt;
     use std::process::Command;
@@ -446,15 +558,23 @@ fn create_elevated_self_task(command: &str) -> Result<(), String> {
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|e| format!("Не удалось запустить schtasks.exe: {e}"))?;
+        .map_err(|e| {
+            let detail = e.to_string();
+            AppError::with_params(
+                "schtasks_spawn_failed",
+                format!("Failed to launch schtasks.exe: {detail}"),
+                params_map([("detail", detail)]),
+            )
+        })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
-        return Err(format!(
-            "Не удалось создать задачу автозапуска AutorunGuard: {}",
-            detail
+        return Err(AppError::with_params(
+            "self_autostart_task_failed",
+            format!("Failed to create AutorunGuard autostart task: {detail}"),
+            params_map([("detail", detail)]),
         ));
     }
     Ok(())

@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="ru">
+<html lang="en" dir="ltr">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AutorunGuard — Whitelist автозапуска</title>
+  <title>AutorunGuard — Windows 10/11 Startup Whitelist Guard</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -18,27 +18,27 @@
           </svg>
         </div>
         <div>
-          <h1>AutorunGuard</h1>
-          <p class="subtitle">Whitelist-охранник автозапуска Windows 10/11</p>
+          <h1 data-i18n="app.title">AutorunGuard</h1>
+          <p class="subtitle" data-i18n="app.subtitle">Windows 10/11 Startup Whitelist Guard</p>
         </div>
       </div>
 
       <div class="topbar-actions">
-        <div id="adminBadge" class="badge badge-warn" title="Для блокировки HKLM, общей папки автозагрузки и задач планировщика нужны права администратора">
-          Без прав админа
+        <div id="adminBadge" class="badge badge-warn" data-i18n="header.standard_user" data-i18n-title="header.admin_tooltip" title="Administrator rights are required to block HKLM, the all-users Startup folder, and scheduled tasks">
+          Standard user
         </div>
-        <button id="btnElevate" class="btn btn-amber hidden" title="Перезапустить с запросом UAC">
-          Запустить от админа
+        <button id="btnElevate" class="btn btn-amber hidden" data-i18n="header.elevate" data-i18n-title="header.elevate_tooltip" title="Restart with a UAC elevation prompt">
+          Run as admin
         </button>
 
-        <label class="guard-pill" title="Включить или приостановить фоновый мониторинг автозапуска">
+        <label class="guard-pill" data-i18n-title="header.guard_tooltip" title="Enable or pause background startup monitoring">
           <span class="pulse-dot" id="guardDot"></span>
-          <span id="guardLabel">Охрана активна</span>
+          <span id="guardLabel" data-i18n="header.guard_active">Guard active</span>
           <input type="checkbox" id="toggleGuardMaster" checked />
         </label>
 
-        <button id="btnRescan" class="btn btn-primary">
-          Сканировать
+        <button id="btnRescan" class="btn btn-primary" data-i18n="header.scan">
+          Scan
         </button>
       </div>
     </header>
@@ -46,19 +46,19 @@
     <!-- Stats Strip -->
     <section class="stats-grid">
       <button class="stat-card" data-jump-tab="allowed">
-        <span class="stat-label">В Whitelist</span>
+        <span class="stat-label" data-i18n="stats.allowed">Whitelisted</span>
         <span class="stat-value text-green" id="statAllowed">0</span>
       </button>
       <button class="stat-card" data-jump-tab="disabled">
-        <span class="stat-label">Отключено</span>
+        <span class="stat-label" data-i18n="stats.disabled">Disabled</span>
         <span class="stat-value text-muted" id="statDisabled">0</span>
       </button>
       <button class="stat-card" data-jump-tab="quarantine">
-        <span class="stat-label">Заблокировано / Новые</span>
+        <span class="stat-label" data-i18n="stats.quarantine">Blocked / New</span>
         <span class="stat-value text-red" id="statQuarantine">0</span>
       </button>
       <button class="stat-card" data-jump-tab="all">
-        <span class="stat-label">Всего записей</span>
+        <span class="stat-label" data-i18n="stats.total">Total entries</span>
         <span class="stat-value" id="statTotal">0</span>
       </button>
     </section>
@@ -66,41 +66,41 @@
     <!-- Alert Banner -->
     <div id="alertBanner" class="alert-banner hidden">
       <div class="alert-banner-text">
-        <strong>Обнаружены несанкционированные изменения автозапуска:</strong>
-        <span id="alertBannerCount">0</span> записей требуют проверки или находятся в карантине.
+        <strong data-i18n="banner.title">Unauthorized startup changes detected:</strong>
+        <span id="alertBannerText"></span>
       </div>
-      <button class="btn btn-danger btn-sm" id="btnOpenQuarantine">Открыть карантин</button>
+      <button class="btn btn-danger btn-sm" id="btnOpenQuarantine" data-i18n="banner.open_quarantine">Open quarantine</button>
     </div>
 
     <!-- Navigation & Filters -->
     <nav class="toolbar">
       <div class="tabs" role="tablist">
-        <button class="tab active" data-tab="all">Все</button>
-        <button class="tab" data-tab="allowed">Whitelist</button>
-        <button class="tab" data-tab="disabled">Отключённые</button>
+        <button class="tab active" data-tab="all" data-i18n="tab.all">All</button>
+        <button class="tab" data-tab="allowed" data-i18n="tab.allowed">Whitelist</button>
+        <button class="tab" data-tab="disabled" data-i18n="tab.disabled">Disabled</button>
         <button class="tab" data-tab="quarantine">
-          Карантин <span class="tab-count hidden" id="quarantineTabCount">0</span>
+          <span data-i18n="tab.quarantine">Quarantine</span>
+          <span class="tab-count hidden" id="quarantineTabCount">0</span>
         </button>
-        <button class="tab" data-tab="events">Журнал</button>
-        <button class="tab" data-tab="settings">Настройки</button>
+        <button class="tab" data-tab="events" data-i18n="tab.events">Event log</button>
+        <button class="tab" data-tab="settings" data-i18n="tab.settings">Settings</button>
       </div>
 
       <div class="filters" id="entryFilters">
-        <button id="btnCleanupMissing" class="btn btn-ghost btn-sm hidden" title="Удалить из Whitelist записи, которых больше нет в системе">
-          Очистить отсутствующие (<span id="missingCount">0</span>)
-        </button>
+        <button id="btnCleanupMissing" class="btn btn-ghost btn-sm hidden" data-i18n-title="filter.cleanup_missing_tooltip" title="Remove entries from Whitelist that no longer exist in the system"></button>
         <input
           type="search"
           id="searchInput"
           class="input-search"
-          placeholder="Поиск по имени, пути или ветке реестра..."
+          data-i18n-placeholder="filter.search_placeholder"
+          placeholder="Search by name, path, or registry key..."
         />
         <select id="sourceFilter" class="select-input">
-          <option value="all">Все источники</option>
-          <option value="hkcu">Реестр HKCU</option>
-          <option value="hklm">Реестр HKLM / WOW64</option>
-          <option value="folder">Папки автозагрузки</option>
-          <option value="task">Планировщик задач</option>
+          <option value="all" data-i18n="filter.source_all">All sources</option>
+          <option value="hkcu" data-i18n="filter.source_hkcu">Registry HKCU</option>
+          <option value="hklm" data-i18n="filter.source_hklm">Registry HKLM / WOW64</option>
+          <option value="folder" data-i18n="filter.source_folder">Startup folders</option>
+          <option value="task" data-i18n="filter.source_task">Task Scheduler</option>
         </select>
       </div>
     </nav>
@@ -115,8 +115,8 @@
       <!-- Event Log View -->
       <section id="viewEvents" class="panel hidden">
         <div class="panel-header">
-          <h2>Журнал событий охранника</h2>
-          <button id="btnClearEvents" class="btn btn-ghost btn-sm">Очистить журнал</button>
+          <h2 data-i18n="events.title">Guard event log</h2>
+          <button id="btnClearEvents" class="btn btn-ghost btn-sm" data-i18n="events.clear">Clear log</button>
         </div>
         <div id="eventsContainer" class="events-list"></div>
       </section>
@@ -124,16 +124,26 @@
       <!-- Settings View -->
       <section id="viewSettings" class="panel hidden">
         <div class="panel-header">
-          <h2>Настройки AutorunGuard</h2>
-          <span class="muted">Изменения сохраняются автоматически</span>
+          <h2 data-i18n="settings.title">AutorunGuard Settings</h2>
+          <span class="muted" data-i18n="settings.autosave_hint">Changes are saved automatically</span>
         </div>
 
         <div class="settings-grid">
           <div class="setting-row">
             <div>
-              <div class="setting-title">Жёсткий Whitelist (автоблокировка)</div>
-              <div class="setting-desc">
-                Сразу убирать новые и повторно добавленные программы из реестра/папок и отключать новые задачи планировщика.
+              <div class="setting-title" data-i18n="settings.language_title">Language</div>
+              <div class="setting-desc" data-i18n="settings.language_desc">
+                Interface language, tray menu, alerts, and event log entries. Missing strings fall back to English.
+              </div>
+            </div>
+            <select id="settingLanguage" class="select-input select-language" data-i18n-aria-label="settings.language_title" aria-label="Language"></select>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-title" data-i18n="settings.auto_block_title">Strict Whitelist (auto-block)</div>
+              <div class="setting-desc" data-i18n="settings.auto_block_desc">
+                Immediately remove new and re-added programs from registry/folders and disable new scheduled tasks.
               </div>
             </div>
             <label class="switch">
@@ -144,9 +154,9 @@
 
           <div class="setting-row">
             <div>
-              <div class="setting-title">Контроль Планировщика задач (Logon / Boot)</div>
-              <div class="setting-desc">
-                Отслеживать сторонние задачи Windows Task Scheduler, запускаемые при входе или старте системы.
+              <div class="setting-title" data-i18n="settings.scan_tasks_title">Monitor Task Scheduler (Logon / Boot)</div>
+              <div class="setting-desc" data-i18n="settings.scan_tasks_desc">
+                Track third-party Windows Task Scheduler tasks triggered at logon or system startup.
               </div>
             </div>
             <label class="switch">
@@ -157,9 +167,9 @@
 
           <div class="setting-row">
             <div>
-              <div class="setting-title">Сворачивать в системный трей при закрытии</div>
-              <div class="setting-desc">
-                Кнопка «×» скрывает окно в трей, оставляя фоновый мониторинг включённым. Полный выход — через меню трея.
+              <div class="setting-title" data-i18n="settings.minimize_tray_title">Minimize to system tray on close</div>
+              <div class="setting-desc" data-i18n="settings.minimize_tray_desc">
+                The close button hides the window to the tray while keeping background monitoring active. Exit completely via the tray menu.
               </div>
             </div>
             <label class="switch">
@@ -170,9 +180,12 @@
 
           <div class="setting-row">
             <div>
-              <div class="setting-title">Запускать AutorunGuard вместе с Windows</div>
+              <div class="setting-title" data-i18n="settings.self_autostart_title">Launch AutorunGuard with Windows</div>
               <div class="setting-desc">
-                При правах администратора создаёт задачу планировщика с флагом <code>--minimized</code> (запуск сразу с админ-правами без UAC); без прав админа добавляет запись в <code>HKCU\Run</code>.
+                <span data-i18n="settings.self_autostart_desc_part1">When running as administrator, creates a scheduled task with</span>
+                <code>--minimized</code>
+                <span data-i18n="settings.self_autostart_desc_part2">(elevated startup without a UAC prompt); otherwise adds an entry to</span>
+                <code>HKCU\Run</code><span data-i18n="settings.self_autostart_desc_part3">.</span>
               </div>
             </div>
             <label class="switch">
@@ -183,9 +196,9 @@
 
           <div class="setting-row">
             <div>
-              <div class="setting-title">Интервал проверки реестра и папок (сек.)</div>
-              <div class="setting-desc">
-                Как часто охранник сверяет состояние автозапуска с Whitelist (от 1 до 60 сек.).
+              <div class="setting-title" data-i18n="settings.poll_interval_title">Registry and folder check interval (sec.)</div>
+              <div class="setting-desc" data-i18n="settings.poll_interval_desc">
+                How often the guard compares startup locations against the Whitelist (1 to 60 sec.).
               </div>
             </div>
             <input type="number" id="setPollInterval" class="input-number" min="1" max="60" value="2" />
@@ -194,12 +207,12 @@
 
         <div class="settings-footer">
           <div class="data-path-box">
-            <span class="muted">Папка базы и карантина:</span>
+            <span class="muted" data-i18n="settings.data_dir_label">Database and quarantine folder:</span>
             <code id="dataDirPath">—</code>
           </div>
           <div class="settings-buttons">
-            <button id="btnOpenDataDir" class="btn btn-ghost">Открыть папку</button>
-            <button id="btnExportJson" class="btn btn-ghost">Экспорт Whitelist (JSON)</button>
+            <button id="btnOpenDataDir" class="btn btn-ghost" data-i18n="settings.open_data_dir">Open folder</button>
+            <button id="btnExportJson" class="btn btn-ghost" data-i18n="settings.export_json">Export Whitelist (JSON)</button>
           </div>
         </div>
       </section>
@@ -209,12 +222,12 @@
   <!-- Confirmation Modal for Permanent Delete -->
   <div id="confirmModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
     <div class="modal-dialog">
-      <h3 id="confirmTitle">Удалить запись навсегда?</h3>
+      <h3 id="confirmTitle" data-i18n="modal.delete_default_title">Delete entry permanently?</h3>
       <p id="confirmBody" class="modal-body"></p>
       <div id="confirmWarning" class="modal-warning hidden"></div>
       <div class="modal-actions">
-        <button id="btnConfirmCancel" class="btn btn-ghost">Отмена</button>
-        <button id="btnConfirmOk" class="btn btn-danger">Удалить навсегда</button>
+        <button id="btnConfirmCancel" class="btn btn-ghost" data-i18n="modal.cancel">Cancel</button>
+        <button id="btnConfirmOk" class="btn btn-danger" data-i18n="modal.confirm_delete">Delete permanently</button>
       </div>
     </div>
   </div>
@@ -222,6 +235,7 @@
   <!-- Toast Stack -->
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
+  <script src="i18n.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
