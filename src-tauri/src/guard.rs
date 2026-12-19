@@ -198,242 +198,18 @@ impl GuardEngine {
                 let guard_enabled = state.settings.guard_enabled;
                 let auto_block = state.settings.auto_block_new;
 
-                let mut scanned_map: HashMap<String, ScannedEntry> = HashMap::new();
-                for item in scanned {
-                    scanned_map.insert(item.compute_id(), item);
-                }
-
-                // Mark entries covered by this scan cycle as absent if no longer active.
-                for entry in &mut state.entries {
-                    let covered = scan_tasks || entry.source != SourceKind::ScheduledTask;
-                    if covered && entry.present_in_system {
-                        let still_active = scanned_map
-                            .get(&entry.id)
-                            .map(|s| s.enabled_in_system)
-                            .unwrap_or(false);
-                        if !still_active {
-                            entry.present_in_system = false;
-                            changed = true;
-                        }
-                    }
-                }
-
-                let existing_indices: HashMap<String, usize> = state
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, e)| (e.id.clone(), idx))
-                    .collect();
-
-                for (id, item) in scanned_map {
-                    if let Some(&idx) = existing_indices.get(&id) {
-                        if !item.enabled_in_system {
-                            continue;
-                        }
-                        let status = state.entries[idx].status.clone();
-                        let old_command = state.entries[idx].command.clone();
-                        let old_hash = state.entries[idx].content_hash.clone();
-                        state.entries[idx].last_seen = now.clone();
-
-                        // Backfill metadata for entries migrated from v0.1.0 without triggering false alerts.
-                        if state.entries[idx].reg_value_type.is_none()
-                            && item.reg_value_type.is_some()
-                        {
-                            state.entries[idx].reg_value_type = item.reg_value_type.clone();
-                            changed = true;
-                        }
-                        if state.entries[idx].content_hash.is_none() && item.content_hash.is_some()
-                        {
-                            state.entries[idx].content_hash = item.content_hash.clone();
-                            changed = true;
-                        }
-
-                        match status {
-                            EntryStatus::Allowed => {
-                                let command_changed = old_command != item.command;
-                                let hash_changed = old_hash.is_some()
-                                    && item.content_hash.is_some()
-                                    && old_hash != item.content_hash;
-
-                                if command_changed || hash_changed {
-                                    if command_changed {
-                                        state.entries[idx].original_command =
-                                            Some(old_command.clone());
-                                        state.entries[idx].command = item.command.clone();
-                                    }
-                                    if hash_changed {
-                                        state.entries[idx].original_content_hash = old_hash.clone();
-                                        state.entries[idx].content_hash = item.content_hash.clone();
-                                    }
-                                    if item.reg_value_type.is_some() {
-                                        state.entries[idx].reg_value_type =
-                                            item.reg_value_type.clone();
-                                    }
-                                    state.entries[idx].status = EntryStatus::Tampered;
-                                    state.entries[idx].present_in_system = true;
-                                    changed = true;
-
-                                    let (old_val, new_val) = if command_changed {
-                                        (old_command.clone(), item.command.clone())
-                                    } else {
-                                        (
-                                            short_hash(old_hash.as_deref()).to_string(),
-                                            short_hash(item.content_hash.as_deref()).to_string(),
-                                        )
-                                    };
-
-                                    if guard_enabled && auto_block {
-                                        to_enforce.push(PendingEnforce {
-                                            entry: state.entries[idx].clone(),
-                                            reason: EnforceReason::Tampered {
-                                                old: old_val,
-                                                new: new_val,
-                                                is_command: command_changed,
-                                            },
-                                        });
-                                    } else {
-                                        if command_changed {
-                                            state.push_event(GuardEvent::structured(
-                                                "warn",
-                                                "entry_tampered_command",
-                                                "Whitelisted entry modified",
-                                                &item.name,
-                                                None,
-                                                format!("Was: {old_val} -> Now: {new_val}"),
-                                                Some(params_map([
-                                                    ("old", old_val),
-                                                    ("new", new_val),
-                                                ])),
-                                            ));
-                                            alerts.push(build_alert(
-                                                &active_locale,
-                                                "alert.entry_tampered_command",
-                                                "block",
-                                                id,
-                                                &[("name", &item.name)],
-                                            ));
-                                        } else {
-                                            state.push_event(GuardEvent::structured(
-                                                "warn",
-                                                "entry_tampered_file",
-                                                "Whitelisted file modified",
-                                                &item.name,
-                                                None,
-                                                format!(
-                                                    "File contents changed (SHA-256: {old_val} -> {new_val})"
-                                                ),
-                                                Some(params_map([
-                                                    ("old", old_val),
-                                                    ("new", new_val),
-                                                ])),
-                                            ));
-                                            alerts.push(build_alert(
-                                                &active_locale,
-                                                "alert.entry_tampered_file",
-                                                "block",
-                                                id,
-                                                &[("name", &item.name)],
-                                            ));
-                                        }
-                                    }
-                                } else if !state.entries[idx].present_in_system {
-                                    state.entries[idx].present_in_system = true;
-                                    changed = true;
-                                }
-                            }
-                            EntryStatus::Disabled | EntryStatus::Blocked => {
-                                state.entries[idx].command = item.command.clone();
-                                if item.content_hash.is_some() {
-                                    state.entries[idx].content_hash = item.content_hash.clone();
-                                }
-                                if item.reg_value_type.is_some() {
-                                    state.entries[idx].reg_value_type = item.reg_value_type.clone();
-                                }
-                                changed = true;
-
-                                if guard_enabled && auto_block {
-                                    to_enforce.push(PendingEnforce {
-                                        entry: state.entries[idx].clone(),
-                                        reason: EnforceReason::Reappeared {
-                                            location: item.location.clone(),
-                                            source_key: item.source.key(),
-                                        },
-                                    });
-                                } else {
-                                    state.entries[idx].present_in_system = true;
-                                }
-                            }
-                            EntryStatus::Pending | EntryStatus::Tampered => {
-                                if state.entries[idx].command != item.command {
-                                    state.entries[idx].command = item.command.clone();
-                                    changed = true;
-                                }
-                                if item.content_hash.is_some()
-                                    && state.entries[idx].content_hash != item.content_hash
-                                {
-                                    state.entries[idx].content_hash = item.content_hash.clone();
-                                    changed = true;
-                                }
-                                if !state.entries[idx].present_in_system {
-                                    state.entries[idx].present_in_system = true;
-                                    changed = true;
-                                }
-                            }
-                        }
-                    } else {
-                        if !item.enabled_in_system {
-                            continue;
-                        }
-
-                        changed = true;
-                        let candidate = build_entry(
-                            id.clone(),
-                            &item,
-                            EntryStatus::Pending,
-                            true,
-                            None,
-                            &now,
-                        );
-                        state.entries.insert(0, candidate.clone());
-
-                        if guard_enabled && auto_block {
-                            to_enforce.push(PendingEnforce {
-                                entry: candidate,
-                                reason: EnforceReason::NewEntry {
-                                    source_key: item.source.key(),
-                                    source_label: item.source.label(),
-                                    command: item.command.clone(),
-                                },
-                            });
-                        } else {
-                            let source_key = item.source.key();
-                            let source_label = item.source.label();
-                            state.push_event(GuardEvent::structured(
-                                "warn",
-                                "new_detected",
-                                "New autorun entry detected",
-                                &item.name,
-                                None,
-                                format!("{source_label} | {}", item.command),
-                                Some(params_map([
-                                    ("source_key", source_key.to_string()),
-                                    ("source", source_label.to_string()),
-                                    ("command", item.command.clone()),
-                                ])),
-                            ));
-                            if guard_enabled {
-                                let localized_source =
-                                    i18n::t(&active_locale, &format!("source.{source_key}"));
-                                alerts.push(build_alert(
-                                    &active_locale,
-                                    "alert.new_detected",
-                                    "warn",
-                                    id,
-                                    &[("name", &item.name), ("source", &localized_source)],
-                                ));
-                            }
-                        }
-                    }
+                if reconcile_entries(
+                    &mut state,
+                    scanned,
+                    scan_tasks,
+                    guard_enabled,
+                    auto_block,
+                    &active_locale,
+                    &now,
+                    &mut to_enforce,
+                    &mut alerts,
+                ) {
+                    changed = true;
                 }
             }
         }
@@ -1143,5 +919,350 @@ fn build_entry(
         original_content_hash: None,
         first_seen: now.to_string(),
         last_seen: now.to_string(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_entries(
+    state: &mut AppStateData,
+    scanned: Vec<ScannedEntry>,
+    scan_tasks: bool,
+    guard_enabled: bool,
+    auto_block: bool,
+    active_locale: &str,
+    now: &str,
+    to_enforce: &mut Vec<PendingEnforce>,
+    alerts: &mut Vec<GuardAlertPayload>,
+) -> bool {
+    let mut changed = false;
+
+    let mut scanned_map: HashMap<String, ScannedEntry> = HashMap::new();
+    for item in scanned {
+        scanned_map.insert(item.compute_id(), item);
+    }
+
+    // Mark entries covered by this scan cycle as absent if no longer active.
+    for entry in &mut state.entries {
+        let covered = scan_tasks || entry.source != SourceKind::ScheduledTask;
+        if covered && entry.present_in_system {
+            let still_active = scanned_map
+                .get(&entry.id)
+                .map(|s| s.enabled_in_system)
+                .unwrap_or(false);
+            if !still_active {
+                entry.present_in_system = false;
+                changed = true;
+            }
+        }
+    }
+
+    let existing_indices: HashMap<String, usize> = state
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(idx, e)| (e.id.clone(), idx))
+        .collect();
+
+    // Collect newly detected entries separately so `state.entries` indices never shift mid-loop.
+    let mut new_entries: Vec<StartupEntry> = Vec::new();
+
+    for (id, item) in scanned_map {
+        if let Some(&idx) = existing_indices.get(&id) {
+            if !item.enabled_in_system {
+                continue;
+            }
+            let status = state.entries[idx].status.clone();
+            let old_command = state.entries[idx].command.clone();
+            let old_hash = state.entries[idx].content_hash.clone();
+            state.entries[idx].last_seen = now.to_string();
+
+            // Backfill metadata for entries migrated from v0.1.0 without triggering false alerts.
+            if state.entries[idx].reg_value_type.is_none() && item.reg_value_type.is_some() {
+                state.entries[idx].reg_value_type = item.reg_value_type.clone();
+                changed = true;
+            }
+            if state.entries[idx].content_hash.is_none() && item.content_hash.is_some() {
+                state.entries[idx].content_hash = item.content_hash.clone();
+                changed = true;
+            }
+
+            match status {
+                EntryStatus::Allowed => {
+                    let command_changed = old_command != item.command;
+                    let hash_changed = old_hash.is_some()
+                        && item.content_hash.is_some()
+                        && old_hash != item.content_hash;
+
+                    if command_changed || hash_changed {
+                        if command_changed {
+                            state.entries[idx].original_command = Some(old_command.clone());
+                            state.entries[idx].command = item.command.clone();
+                        }
+                        if hash_changed {
+                            state.entries[idx].original_content_hash = old_hash.clone();
+                            state.entries[idx].content_hash = item.content_hash.clone();
+                        }
+                        if item.reg_value_type.is_some() {
+                            state.entries[idx].reg_value_type = item.reg_value_type.clone();
+                        }
+                        state.entries[idx].status = EntryStatus::Tampered;
+                        state.entries[idx].present_in_system = true;
+                        changed = true;
+
+                        let (old_val, new_val) = if command_changed {
+                            (old_command.clone(), item.command.clone())
+                        } else {
+                            (
+                                short_hash(old_hash.as_deref()).to_string(),
+                                short_hash(item.content_hash.as_deref()).to_string(),
+                            )
+                        };
+
+                        if guard_enabled && auto_block {
+                            to_enforce.push(PendingEnforce {
+                                entry: state.entries[idx].clone(),
+                                reason: EnforceReason::Tampered {
+                                    old: old_val,
+                                    new: new_val,
+                                    is_command: command_changed,
+                                },
+                            });
+                        } else if command_changed {
+                            state.push_event(GuardEvent::structured(
+                                "warn",
+                                "entry_tampered_command",
+                                "Whitelisted entry modified",
+                                &item.name,
+                                None,
+                                format!("Was: {old_val} -> Now: {new_val}"),
+                                Some(params_map([("old", old_val), ("new", new_val)])),
+                            ));
+                            alerts.push(build_alert(
+                                active_locale,
+                                "alert.entry_tampered_command",
+                                "block",
+                                id,
+                                &[("name", &item.name)],
+                            ));
+                        } else {
+                            state.push_event(GuardEvent::structured(
+                                "warn",
+                                "entry_tampered_file",
+                                "Whitelisted file modified",
+                                &item.name,
+                                None,
+                                format!(
+                                    "File contents changed (SHA-256: {old_val} -> {new_val})"
+                                ),
+                                Some(params_map([("old", old_val), ("new", new_val)])),
+                            ));
+                            alerts.push(build_alert(
+                                active_locale,
+                                "alert.entry_tampered_file",
+                                "block",
+                                id,
+                                &[("name", &item.name)],
+                            ));
+                        }
+                    } else if !state.entries[idx].present_in_system {
+                        state.entries[idx].present_in_system = true;
+                        changed = true;
+                    }
+                }
+                EntryStatus::Disabled | EntryStatus::Blocked => {
+                    state.entries[idx].command = item.command.clone();
+                    if item.content_hash.is_some() {
+                        state.entries[idx].content_hash = item.content_hash.clone();
+                    }
+                    if item.reg_value_type.is_some() {
+                        state.entries[idx].reg_value_type = item.reg_value_type.clone();
+                    }
+                    changed = true;
+
+                    if guard_enabled && auto_block {
+                        to_enforce.push(PendingEnforce {
+                            entry: state.entries[idx].clone(),
+                            reason: EnforceReason::Reappeared {
+                                location: item.location.clone(),
+                                source_key: item.source.key(),
+                            },
+                        });
+                    } else {
+                        state.entries[idx].present_in_system = true;
+                    }
+                }
+                EntryStatus::Pending | EntryStatus::Tampered => {
+                    if state.entries[idx].command != item.command {
+                        state.entries[idx].command = item.command.clone();
+                        changed = true;
+                    }
+                    if item.content_hash.is_some()
+                        && state.entries[idx].content_hash != item.content_hash
+                    {
+                        state.entries[idx].content_hash = item.content_hash.clone();
+                        changed = true;
+                    }
+                    if !state.entries[idx].present_in_system {
+                        state.entries[idx].present_in_system = true;
+                        changed = true;
+                    }
+                }
+            }
+        } else {
+            if !item.enabled_in_system {
+                continue;
+            }
+
+            changed = true;
+            let candidate = build_entry(id.clone(), &item, EntryStatus::Pending, true, None, now);
+            new_entries.push(candidate.clone());
+
+            if guard_enabled && auto_block {
+                to_enforce.push(PendingEnforce {
+                    entry: candidate,
+                    reason: EnforceReason::NewEntry {
+                        source_key: item.source.key(),
+                        source_label: item.source.label(),
+                        command: item.command.clone(),
+                    },
+                });
+            } else {
+                let source_key = item.source.key();
+                let source_label = item.source.label();
+                state.push_event(GuardEvent::structured(
+                    "warn",
+                    "new_detected",
+                    "New autorun entry detected",
+                    &item.name,
+                    None,
+                    format!("{source_label} | {}", item.command),
+                    Some(params_map([
+                        ("source_key", source_key.to_string()),
+                        ("source", source_label.to_string()),
+                        ("command", item.command.clone()),
+                    ])),
+                ));
+                if guard_enabled {
+                    let localized_source = i18n::t(active_locale, &format!("source.{source_key}"));
+                    alerts.push(build_alert(
+                        active_locale,
+                        "alert.new_detected",
+                        "warn",
+                        id,
+                        &[("name", &item.name), ("source", &localized_source)],
+                    ));
+                }
+            }
+        }
+    }
+
+    if !new_entries.is_empty() {
+        state.entries.splice(0..0, new_entries);
+    }
+
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_scanned(source: SourceKind, location: &str, name: &str, command: &str) -> ScannedEntry {
+        ScannedEntry {
+            name: name.to_string(),
+            command: command.to_string(),
+            location: location.to_string(),
+            source,
+            enabled_in_system: true,
+            reg_value_type: Some("REG_SZ".to_string()),
+            content_hash: None,
+        }
+    }
+
+    #[test]
+    fn new_entry_does_not_shift_existing_indices_or_cause_false_tamper() {
+        let initial_ts = "2026-12-19T12:28:00+00:00";
+        let scan_ts = "2026-12-19T12:56:59+00:00";
+
+        let ae = make_scanned(
+            SourceKind::RegistryHklmRun,
+            r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run",
+            "launch_ae_remap",
+            r"I:\smooth_scroll\launch_ae_remap.bat",
+        );
+        let java = make_scanned(
+            SourceKind::RegistryWow64Run,
+            r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
+            "SunJavaUpdateSched",
+            r#""C:\Program Files (x86)\Common Files\Java\Java Update\jusched.exe""#,
+        );
+        let new_task = make_scanned(
+            SourceKind::ScheduledTask,
+            r"\GoogleSystem\GoogleUpdater\GoogleUpdaterTaskSystem",
+            "GoogleUpdaterTaskSystem",
+            r#""C:\Program Files (x86)\Google\GoogleUpdater\updater.exe" --wake --system"#,
+        );
+
+        let mut state = AppStateData {
+            initialized: true,
+            settings: GuardSettings::default(),
+            entries: vec![
+                build_entry(ae.compute_id(), &ae, EntryStatus::Allowed, true, None, initial_ts),
+                build_entry(java.compute_id(), &java, EntryStatus::Allowed, true, None, initial_ts),
+            ],
+            events: Vec::new(),
+        };
+
+        // Run multiple times to eliminate HashMap iteration-order luck.
+        for run in 0..20 {
+            let mut to_enforce = Vec::new();
+            let mut alerts = Vec::new();
+            let task = make_scanned(
+                SourceKind::ScheduledTask,
+                &format!(r"\GoogleSystem\GoogleUpdater\Task_{run}"),
+                &format!("Task_{run}"),
+                r#""C:\Program Files (x86)\Google\GoogleUpdater\updater.exe" --wake"#,
+            );
+
+            let changed = reconcile_entries(
+                &mut state,
+                vec![ae.clone(), java.clone(), task.clone(), new_task.clone()],
+                true,
+                true,
+                true,
+                "en",
+                scan_ts,
+                &mut to_enforce,
+                &mut alerts,
+            );
+            assert!(changed);
+
+            let ae_entry = state
+                .entries
+                .iter()
+                .find(|e| e.name == "launch_ae_remap")
+                .expect("launch_ae_remap must remain present");
+            assert_eq!(ae_entry.status, EntryStatus::Allowed);
+            assert_eq!(ae_entry.command, ae.command);
+            assert_eq!(ae_entry.original_command, None);
+            assert_eq!(ae_entry.last_seen, scan_ts);
+
+            let java_entry = state
+                .entries
+                .iter()
+                .find(|e| e.name == "SunJavaUpdateSched")
+                .expect("SunJavaUpdateSched must remain present");
+            assert_eq!(java_entry.status, EntryStatus::Allowed);
+            assert_eq!(java_entry.command, java.command);
+            assert_eq!(java_entry.original_command, None);
+            assert_eq!(java_entry.last_seen, scan_ts);
+
+            assert!(
+                !to_enforce
+                    .iter()
+                    .any(|job| matches!(job.reason, EnforceReason::Tampered { .. })),
+                "no false tampering must be queued"
+            );
+        }
     }
 }

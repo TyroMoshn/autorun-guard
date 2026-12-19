@@ -15,6 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 - Single-instance window focusing now uses a locale-independent Win32 window property (`AutorunGuard.MainWindow`) instead of matching a localized window title.
+- Fixed an index-shift bug during scan reconciliation where inserting a newly detected entry shifted cached `state.entries` indices, causing neighboring entries to be overwritten and falsely flagged/blocked as tampered. Added a regression unit test.
 
 ## [0.2.0]
 
