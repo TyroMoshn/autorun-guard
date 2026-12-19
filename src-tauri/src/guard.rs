@@ -7,12 +7,14 @@ use crate::models::{
 };
 use crate::scanner;
 use crate::storage::StoragePaths;
+use crate::watcher;
 use crate::win_utils;
 use chrono::Utc;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_notification::NotificationExt;
+use tokio::sync::Notify;
 
 enum EnforceReason {
     Tampered {
@@ -41,6 +43,8 @@ pub struct GuardEngine {
     pub state: Arc<Mutex<AppStateData>>,
     /// Serializes scans and manual enforcer mutations to prevent TOCTOU races.
     pub op_lock: Arc<Mutex<()>>,
+    /// Wakes the background loop immediately when settings (interval / enabled) change.
+    pub settings_notify: Arc<Notify>,
     pub paths: StoragePaths,
 }
 
@@ -51,6 +55,7 @@ impl GuardEngine {
         Self {
             state: Arc::new(Mutex::new(loaded)),
             op_lock: Arc::new(Mutex::new(())),
+            settings_notify: Arc::new(Notify::new()),
             paths,
         }
     }
@@ -112,6 +117,9 @@ impl GuardEngine {
                 e.critical_badge = None;
                 e.critical_hint = None;
                 e.source_label = e.source.label().to_string();
+                e.source_category = e.source.category().to_string();
+                e.requires_admin = e.source.requires_admin();
+                e.can_restore_original = e.source.supports_command_restore();
                 e
             })
             .collect();
@@ -139,7 +147,7 @@ impl GuardEngine {
 
     /// Runs a scan and reconciles the live Windows startup state against the whitelist.
     /// Holds `op_lock` across the cycle to prevent races, while never holding `state` mutex
-    /// during external I/O or subprocess calls (`powershell.exe`, `schtasks.exe`).
+    /// during external I/O or COM calls.
     pub fn scan_and_enforce(&self, include_tasks: bool, app_handle: Option<&AppHandle>) {
         let _op_guard = self.lock_op();
 
@@ -150,16 +158,18 @@ impl GuardEngine {
         };
 
         // Phase 2: Perform live system scan (no state lock held).
-        let scanned = scanner::scan_all(scan_tasks);
+        let scan_result = scanner::scan_all(scan_tasks);
+        let scanned = scan_result.entries;
+        let effective_scan_tasks = scan_tasks && scan_result.tasks_scanned;
         let now = Utc::now().to_rfc3339();
         let mut alerts: Vec<GuardAlertPayload> = Vec::new();
         let mut to_enforce: Vec<PendingEnforce> = Vec::new();
         let mut changed = false;
 
         // Phase 3: Reconcile scanned items against in-memory state and queue enforcer work.
-        {
+        let active_locale = {
             let mut state = self.lock_state();
-            let active_locale = i18n::resolve_locale(state.settings.language.as_deref());
+            let locale = i18n::resolve_locale(state.settings.language.as_deref());
 
             if !state.initialized {
                 let mut active_count = 0usize;
@@ -201,10 +211,10 @@ impl GuardEngine {
                 if reconcile_entries(
                     &mut state,
                     scanned,
-                    scan_tasks,
+                    effective_scan_tasks,
                     guard_enabled,
                     auto_block,
-                    &active_locale,
+                    &locale,
                     &now,
                     &mut to_enforce,
                     &mut alerts,
@@ -212,7 +222,8 @@ impl GuardEngine {
                     changed = true;
                 }
             }
-        }
+            locale
+        };
 
         // Phase 4: Execute enforcer calls WITHOUT holding the state mutex.
         let mut enforce_results = Vec::with_capacity(to_enforce.len());
@@ -224,7 +235,7 @@ impl GuardEngine {
         // Phase 5: Apply enforcer results under state lock and persist once.
         if !enforce_results.is_empty() || changed {
             let mut state = self.lock_state();
-            let active_locale = i18n::resolve_locale(state.settings.language.as_deref());
+            let locale = i18n::resolve_locale(state.settings.language.as_deref());
             for (job, res) in enforce_results {
                 let id = job.entry.id.clone();
                 let name = job.entry.name.clone();
@@ -267,7 +278,7 @@ impl GuardEngine {
                             ));
                         }
                         alerts.push(build_alert(
-                            &active_locale,
+                            &locale,
                             "alert.tamper_blocked",
                             "block",
                             id,
@@ -286,7 +297,7 @@ impl GuardEngine {
                             Some(params_map([("error", err_msg)])),
                         ));
                         alerts.push(build_alert(
-                            &active_locale,
+                            &locale,
                             "alert.tamper_block_failed",
                             "block",
                             id,
@@ -316,10 +327,9 @@ impl GuardEngine {
                             format!("Location: {location}"),
                             Some(params_map([("location", location)])),
                         ));
-                        let localized_source =
-                            i18n::t(&active_locale, &format!("source.{source_key}"));
+                        let localized_source = i18n::t(&locale, &format!("source.{source_key}"));
                         alerts.push(build_alert(
-                            &active_locale,
+                            &locale,
                             "alert.repeat_blocked",
                             "block",
                             id,
@@ -340,6 +350,13 @@ impl GuardEngine {
                             None,
                             err_msg.clone(),
                             Some(params_map([("error", err_msg)])),
+                        ));
+                        alerts.push(build_alert(
+                            &locale,
+                            "alert.new_block_failed",
+                            "warn",
+                            id,
+                            &[("name", &name)],
                         ));
                     }
                     (
@@ -368,10 +385,9 @@ impl GuardEngine {
                                 ("command", command),
                             ])),
                         ));
-                        let localized_source =
-                            i18n::t(&active_locale, &format!("source.{source_key}"));
+                        let localized_source = i18n::t(&locale, &format!("source.{source_key}"));
                         alerts.push(build_alert(
-                            &active_locale,
+                            &locale,
                             "alert.new_blocked",
                             "block",
                             id,
@@ -390,7 +406,7 @@ impl GuardEngine {
                             Some(params_map([("error", err_msg)])),
                         ));
                         alerts.push(build_alert(
-                            &active_locale,
+                            &locale,
                             "alert.new_block_failed",
                             "warn",
                             id,
@@ -406,12 +422,14 @@ impl GuardEngine {
             }
         }
 
-        // Phase 6: Notify UI + send native Windows toast notifications (visible when in tray).
+        // Phase 6: Notify UI + send aggregated native Windows toast notification (avoids spam).
         if let Some(app) = app_handle {
             if changed {
                 let _ = app.emit("state-updated", ());
             }
-            for alert in alerts {
+
+            if alerts.len() == 1 {
+                let alert = alerts.into_iter().next().unwrap();
                 let _ = app
                     .notification()
                     .builder()
@@ -419,6 +437,31 @@ impl GuardEngine {
                     .body(&alert.message)
                     .show();
                 let _ = app.emit("guard-alert", alert);
+            } else if alerts.len() > 1 {
+                let count_str = alerts.len().to_string();
+                let has_block = alerts.iter().any(|a| a.level == "block");
+                let level = if has_block { "block" } else { "warn" };
+                let summary = GuardAlertPayload {
+                    title: i18n::t_fmt(
+                        &active_locale,
+                        "alert.batch_summary.title",
+                        &[("count", &count_str)],
+                    ),
+                    message: i18n::t_fmt(
+                        &active_locale,
+                        "alert.batch_summary.body",
+                        &[("count", &count_str)],
+                    ),
+                    level: level.to_string(),
+                    entry_id: String::new(),
+                };
+                let _ = app
+                    .notification()
+                    .builder()
+                    .title(&summary.title)
+                    .body(&summary.message)
+                    .show();
+                let _ = app.emit("guard-alert", summary);
             }
         }
     }
@@ -435,7 +478,7 @@ impl GuardEngine {
                 .ok_or_else(|| AppError::new("entry_not_found", "Entry not found"))?
         };
 
-        enforcer::enable_or_restore(&entry_clone)?;
+        enforcer::enable_or_restore(&entry_clone, &self.paths.quarantine_dir)?;
 
         {
             let mut state = self.lock_state();
@@ -557,7 +600,7 @@ impl GuardEngine {
         };
 
         // Propagate errors: never delete from whitelist.json if removal from Windows failed.
-        enforcer::delete_permanently(&entry_clone)?;
+        enforcer::delete_permanently(&entry_clone, &self.paths.quarantine_dir)?;
 
         {
             let mut state = self.lock_state();
@@ -578,6 +621,143 @@ impl GuardEngine {
         Ok(self.snapshot())
     }
 
+    /// Executes a bulk action (`allow`, `disable`, `block`, or `delete`) across multiple entry IDs,
+    /// persisting state once at the end.
+    pub fn bulk_action(&self, ids: Vec<String>, action: &str) -> Result<UiSnapshot, AppError> {
+        if !matches!(action, "allow" | "disable" | "block" | "delete") {
+            return Err(AppError::with_params(
+                "internal_error",
+                format!("Unknown bulk action: {action}"),
+                params_map([("detail", action.to_string())]),
+            ));
+        }
+
+        let _op_guard = self.lock_op();
+        let mut seen = HashSet::new();
+        let unique_ids: Vec<String> = ids
+            .into_iter()
+            .filter(|id| seen.insert(id.clone()))
+            .collect();
+
+        let targets: Vec<StartupEntry> = {
+            let state = self.lock_state();
+            unique_ids
+                .iter()
+                .filter_map(|id| state.entries.iter().find(|e| e.id == *id).cloned())
+                .collect()
+        };
+
+        let mut last_err: Option<AppError> = None;
+        let mut applied_count = 0usize;
+        let mut failed_count = 0usize;
+
+        for entry_clone in targets {
+            let id = entry_clone.id.clone();
+            match action {
+                "allow" => {
+                    match enforcer::enable_or_restore(&entry_clone, &self.paths.quarantine_dir) {
+                        Ok(()) => {
+                            let mut state = self.lock_state();
+                            if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id) {
+                                entry.status = EntryStatus::Allowed;
+                                entry.present_in_system = true;
+                                entry.original_command = None;
+                                entry.original_content_hash = None;
+                                entry.quarantine_path = None;
+                                entry.last_seen = Utc::now().to_rfc3339();
+                            }
+                            applied_count += 1;
+                        }
+                        Err(e) => {
+                            failed_count += 1;
+                            last_err = Some(e);
+                        }
+                    }
+                }
+                "disable" | "block" => {
+                    let target_status = if action == "block" {
+                        EntryStatus::Blocked
+                    } else {
+                        EntryStatus::Disabled
+                    };
+                    match enforcer::disable_or_quarantine(&entry_clone, &self.paths.quarantine_dir)
+                    {
+                        Ok(qpath) => {
+                            let mut state = self.lock_state();
+                            if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id) {
+                                entry.status = target_status;
+                                entry.present_in_system = false;
+                                if qpath.is_some() {
+                                    entry.quarantine_path = qpath;
+                                }
+                            }
+                            applied_count += 1;
+                        }
+                        Err(e) => {
+                            failed_count += 1;
+                            last_err = Some(e);
+                        }
+                    }
+                }
+                "delete" => {
+                    match enforcer::delete_permanently(&entry_clone, &self.paths.quarantine_dir) {
+                        Ok(()) => {
+                            let mut state = self.lock_state();
+                            state.entries.retain(|e| e.id != id);
+                            applied_count += 1;
+                        }
+                        Err(e) => {
+                            failed_count += 1;
+                            last_err = Some(e);
+                        }
+                    }
+                }
+                _ => unreachable!("action validated upfront"),
+            }
+        }
+
+        if applied_count > 0 {
+            let mut state = self.lock_state();
+            let kind = match action {
+                "allow" => "bulk_allowed",
+                "disable" | "block" => "bulk_disabled",
+                _ => "bulk_deleted",
+            };
+            let level = match action {
+                "delete" => "warn",
+                "block" => "block",
+                _ => "info",
+            };
+            state.push_event(GuardEvent::structured(
+                level,
+                kind,
+                format!("Bulk {action}"),
+                "Whitelist",
+                Some("whitelist"),
+                format!("Entries updated: {applied_count}"),
+                Some(params_map([("count", applied_count.to_string())])),
+            ));
+            self.paths.save(&state)?;
+        }
+
+        if let Some(err) = last_err {
+            if applied_count == 0 {
+                return Err(err);
+            }
+            let detail = format!(
+                "{applied_count} succeeded, {failed_count} failed. Last error: {}",
+                err.message
+            );
+            return Err(AppError::with_params(
+                "internal_error",
+                detail.clone(),
+                params_map([("detail", detail)]),
+            ));
+        }
+
+        Ok(self.snapshot())
+    }
+
     pub fn accept_tampered(&self, id: &str) -> Result<UiSnapshot, AppError> {
         let _op_guard = self.lock_op();
         let entry_clone = {
@@ -590,7 +770,7 @@ impl GuardEngine {
                 .ok_or_else(|| AppError::new("entry_not_found", "Entry not found"))?
         };
 
-        enforcer::enable_or_restore(&entry_clone)?;
+        enforcer::enable_or_restore(&entry_clone, &self.paths.quarantine_dir)?;
 
         {
             let mut state = self.lock_state();
@@ -642,7 +822,7 @@ impl GuardEngine {
         })?;
         entry_clone.command = original.clone();
 
-        enforcer::enable_or_restore(&entry_clone)?;
+        enforcer::enable_or_restore(&entry_clone, &self.paths.quarantine_dir)?;
 
         {
             let mut state = self.lock_state();
@@ -712,11 +892,18 @@ impl GuardEngine {
         if let Some(code) = settings.language.as_deref() {
             settings.language = Some(i18n::resolve_locale(Some(code)));
         }
+        if let Some(ref theme) = settings.theme {
+            if !matches!(theme.as_str(), "system" | "dark" | "light") {
+                settings.theme = Some("system".to_string());
+            }
+        }
         {
             let mut state = self.lock_state();
             state.settings = settings;
             self.paths.save(&state)?;
         }
+        // Wake the background loop immediately so new poll_interval_secs / guard_enabled take effect now.
+        self.settings_notify.notify_one();
         Ok(self.snapshot())
     }
 
@@ -822,8 +1009,106 @@ impl GuardEngine {
         })
     }
 
+    pub fn import_json(&self, raw_json: &str) -> Result<UiSnapshot, AppError> {
+        let _op_guard = self.lock_op();
+        let mut imported: AppStateData = serde_json::from_str(raw_json).map_err(|e| {
+            let detail = e.to_string();
+            AppError::with_params(
+                "import_json_failed",
+                format!("Invalid whitelist JSON: {detail}"),
+                params_map([("detail", detail)]),
+            )
+        })?;
+
+        let mut seen_ids = HashSet::new();
+        let mut validated_entries = Vec::with_capacity(imported.entries.len());
+        for mut entry in imported.entries {
+            if !enforcer::is_safe_id(&entry.id) {
+                let detail = format!("Invalid or unsafe entry id in import: '{}'", entry.id);
+                return Err(AppError::with_params(
+                    "internal_error",
+                    detail.clone(),
+                    params_map([("detail", detail)]),
+                ));
+            }
+            if matches!(
+                entry.source,
+                SourceKind::StartupFolderUser | SourceKind::StartupFolderAllUsers
+            ) && !enforcer::is_startup_location_allowed(&entry.source, &entry.location)
+            {
+                let detail = format!(
+                    "Invalid startup folder location in import: '{}'",
+                    entry.location
+                );
+                return Err(AppError::with_params(
+                    "internal_error",
+                    detail.clone(),
+                    params_map([("detail", detail)]),
+                ));
+            }
+            if let Some(ref qpath) = entry.quarantine_path {
+                if !enforcer::is_quarantine_path_allowed(qpath, &self.paths.quarantine_dir) {
+                    let detail = format!(
+                        "Invalid quarantine path outside quarantine directory in import: '{qpath}'"
+                    );
+                    return Err(AppError::with_params(
+                        "internal_error",
+                        detail.clone(),
+                        params_map([("detail", detail)]),
+                    ));
+                }
+            }
+            if !seen_ids.insert(entry.id.clone()) {
+                continue;
+            }
+            entry.can_restore_original = entry.source.supports_command_restore();
+            entry.source_label = entry.source.label().to_string();
+            entry.source_category = entry.source.category().to_string();
+            entry.requires_admin = entry.source.requires_admin();
+            entry.critical_badge = None;
+            entry.critical_hint = None;
+            if entry.critical_key.is_none() {
+                entry.critical_key = detect_critical_key(&entry.name, &entry.command);
+            }
+            validated_entries.push(entry);
+        }
+        imported.entries = validated_entries;
+        imported.settings.poll_interval_secs = imported.settings.poll_interval_secs.clamp(1, 60);
+        if let Some(code) = imported.settings.language.as_deref() {
+            imported.settings.language = Some(i18n::resolve_locale(Some(code)));
+        }
+        if let Some(ref theme) = imported.settings.theme {
+            if !matches!(theme.as_str(), "system" | "dark" | "light") {
+                imported.settings.theme = Some("system".to_string());
+            }
+        }
+        imported.initialized = true;
+        let count = imported.entries.len();
+
+        imported.push_event(GuardEvent::structured(
+            "info",
+            "import_whitelist",
+            "Whitelist imported",
+            "Whitelist",
+            Some("whitelist"),
+            format!("Imported {count} entries from JSON"),
+            Some(params_map([("count", count.to_string())])),
+        ));
+
+        {
+            let mut state = self.lock_state();
+            *state = imported;
+            self.paths.save(&state)?;
+        }
+        self.settings_notify.notify_one();
+        Ok(self.snapshot())
+    }
+
     pub fn start_background_watcher(&self, app_handle: AppHandle) {
         let engine = self.clone();
+        let os_change_notify = Arc::new(Notify::new());
+        watcher::spawn_os_watcher(os_change_notify.clone());
+
         tauri::async_runtime::spawn(async move {
             // Immediate full scan on startup inside spawn_blocking so Tokio workers aren't blocked.
             {
@@ -841,8 +1126,21 @@ impl GuardEngine {
                     let s = engine.lock_state();
                     s.settings.poll_interval_secs.clamp(1, 60)
                 };
-                tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
-                tick = tick.wrapping_add(1);
+
+                let mut triggered_by_os = false;
+                let mut triggered_by_settings = false;
+
+                tokio::select! {
+                    _ = os_change_notify.notified() => {
+                        triggered_by_os = true;
+                    }
+                    _ = engine.settings_notify.notified() => {
+                        triggered_by_settings = true;
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(interval)) => {
+                        tick = tick.wrapping_add(1);
+                    }
+                }
 
                 let should_scan = {
                     let s = engine.lock_state();
@@ -852,9 +1150,12 @@ impl GuardEngine {
                     continue;
                 }
 
-                // Scan Registry + Startup folders every tick; Scheduled Tasks every 10 ticks
-                // (reduces PowerShell/WMI overhead).
-                let include_tasks = tick % 10 == 0;
+                // Event-driven OS wakeup scans Registry + Startup folders immediately;
+                // periodic fallback also refreshes Scheduled Tasks via native COM every 6 ticks
+                // (or immediately when settings are re-enabled).
+                let include_tasks =
+                    triggered_by_settings || (!triggered_by_os && tick.is_multiple_of(6));
+
                 let engine_for_blocking = engine.clone();
                 let handle_for_blocking = app_handle.clone();
                 let _ = tokio::task::spawn_blocking(move || {
@@ -1088,7 +1389,30 @@ fn reconcile_entries(
                             },
                         });
                     } else {
+                        // Transition to Pending so the UI never shows a live entry as "Disabled".
+                        state.entries[idx].status = EntryStatus::Pending;
                         state.entries[idx].present_in_system = true;
+                        let source_key = item.source.key();
+                        state.push_event(GuardEvent::structured(
+                            "warn",
+                            "repeat_detected",
+                            "Disabled entry re-appeared",
+                            &item.name,
+                            None,
+                            format!("Location: {}", item.location),
+                            Some(params_map([("location", item.location.clone())])),
+                        ));
+                        if guard_enabled {
+                            let localized_source =
+                                i18n::t(active_locale, &format!("source.{source_key}"));
+                            alerts.push(build_alert(
+                                active_locale,
+                                "alert.repeat_detected",
+                                "warn",
+                                id,
+                                &[("name", &item.name), ("source", &localized_source)],
+                            ));
+                        }
                     }
                 }
                 EntryStatus::Pending | EntryStatus::Tampered => {
@@ -1207,8 +1531,22 @@ mod tests {
             initialized: true,
             settings: GuardSettings::default(),
             entries: vec![
-                build_entry(ae.compute_id(), &ae, EntryStatus::Allowed, true, None, initial_ts),
-                build_entry(java.compute_id(), &java, EntryStatus::Allowed, true, None, initial_ts),
+                build_entry(
+                    ae.compute_id(),
+                    &ae,
+                    EntryStatus::Allowed,
+                    true,
+                    None,
+                    initial_ts,
+                ),
+                build_entry(
+                    java.compute_id(),
+                    &java,
+                    EntryStatus::Allowed,
+                    true,
+                    None,
+                    initial_ts,
+                ),
             ],
             events: Vec::new(),
         };
@@ -1264,5 +1602,162 @@ mod tests {
                 "no false tampering must be queued"
             );
         }
+    }
+
+    #[test]
+    fn disabled_entry_reappearing_without_autoblock_transitions_to_pending() {
+        let initial_ts = "2026-12-19T12:00:00+00:00";
+        let scan_ts = "2026-12-19T12:05:00+00:00";
+
+        let discord = make_scanned(
+            SourceKind::RegistryHkcuRun,
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "Discord",
+            r#""C:\Discord\Update.exe""#,
+        );
+
+        let mut state = AppStateData {
+            initialized: true,
+            settings: GuardSettings {
+                auto_block_new: false,
+                ..GuardSettings::default()
+            },
+            entries: vec![build_entry(
+                discord.compute_id(),
+                &discord,
+                EntryStatus::Disabled,
+                false,
+                None,
+                initial_ts,
+            )],
+            events: Vec::new(),
+        };
+
+        let mut to_enforce = Vec::new();
+        let mut alerts = Vec::new();
+
+        let changed = reconcile_entries(
+            &mut state,
+            vec![discord],
+            false,
+            true,
+            false,
+            "en",
+            scan_ts,
+            &mut to_enforce,
+            &mut alerts,
+        );
+
+        assert!(changed);
+        assert!(to_enforce.is_empty());
+        assert_eq!(state.entries[0].status, EntryStatus::Pending);
+        assert!(state.entries[0].present_in_system);
+        assert_eq!(alerts.len(), 1);
+    }
+
+    fn make_test_engine() -> GuardEngine {
+        let nonce = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "autorun-guard-test-{}-{nonce}",
+            std::process::id()
+        ));
+        let quarantine_dir = dir.join("quarantine");
+        std::fs::create_dir_all(&quarantine_dir).unwrap();
+        let paths = StoragePaths {
+            state_file: dir.join("whitelist.json"),
+            quarantine_dir,
+            data_dir: dir,
+        };
+        GuardEngine {
+            state: Arc::new(Mutex::new(AppStateData::default())),
+            op_lock: Arc::new(Mutex::new(())),
+            settings_notify: Arc::new(Notify::new()),
+            paths,
+        }
+    }
+
+    #[test]
+    fn bulk_action_rejects_unknown_action_with_empty_ids() {
+        let engine = make_test_engine();
+        let err = engine.bulk_action(vec![], "explode").unwrap_err();
+        assert_eq!(err.code, "internal_error");
+        let _ = std::fs::remove_dir_all(&engine.paths.data_dir);
+    }
+
+    #[test]
+    fn import_json_rejects_path_traversal_and_unsafe_paths() {
+        let engine = make_test_engine();
+        let base_entry = {
+            let s = make_scanned(
+                SourceKind::RegistryHkcuRun,
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "TestApp",
+                r"C:\Test\app.exe",
+            );
+            build_entry(
+                "safe_id-1".to_string(),
+                &s,
+                EntryStatus::Allowed,
+                true,
+                None,
+                "2026-12-19T12:00:00+00:00",
+            )
+        };
+
+        // Unsafe entry ID containing path traversal.
+        let mut bad_id = base_entry.clone();
+        bad_id.id = r"..\..\evil".to_string();
+        let payload = serde_json::to_string(&AppStateData {
+            initialized: true,
+            settings: GuardSettings::default(),
+            entries: vec![bad_id],
+            events: Vec::new(),
+        })
+        .unwrap();
+        assert!(engine.import_json(&payload).is_err());
+
+        // Quarantine path escaping quarantine directory.
+        let mut bad_q = base_entry.clone();
+        bad_q.quarantine_path = Some(r"C:\Windows\System32\notepad.exe".to_string());
+        let payload_q = serde_json::to_string(&AppStateData {
+            initialized: true,
+            settings: GuardSettings::default(),
+            entries: vec![bad_q],
+            events: Vec::new(),
+        })
+        .unwrap();
+        assert!(engine.import_json(&payload_q).is_err());
+
+        // Startup folder entry pointing outside real Startup folder.
+        let mut bad_startup = base_entry.clone();
+        bad_startup.source = SourceKind::StartupFolderUser;
+        bad_startup.location = r"C:\Windows\System32\cmd.exe".to_string();
+        let payload_s = serde_json::to_string(&AppStateData {
+            initialized: true,
+            settings: GuardSettings::default(),
+            entries: vec![bad_startup],
+            events: Vec::new(),
+        })
+        .unwrap();
+        assert!(engine.import_json(&payload_s).is_err());
+
+        // Valid payload with duplicate IDs and out-of-range settings is deduped & normalized.
+        let valid_payload = serde_json::to_string(&AppStateData {
+            initialized: false,
+            settings: GuardSettings {
+                poll_interval_secs: 999,
+                theme: Some("neon".to_string()),
+                ..GuardSettings::default()
+            },
+            entries: vec![base_entry.clone(), base_entry],
+            events: Vec::new(),
+        })
+        .unwrap();
+        let snap = engine.import_json(&valid_payload).unwrap();
+        assert_eq!(snap.entries.len(), 1);
+        assert_eq!(snap.settings.poll_interval_secs, 60);
+        assert_eq!(snap.settings.theme.as_deref(), Some("system"));
+
+        let _ = std::fs::remove_dir_all(&engine.paths.data_dir);
     }
 }

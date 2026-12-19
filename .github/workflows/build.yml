@@ -111,19 +111,30 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
 
-      - name: Run cargo check
+      - name: Run cargo test
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo check --manifest-path src-tauri/Cargo.toml
+          cargo test --manifest-path src-tauri/Cargo.toml
           if ($LASTEXITCODE -ne 0) {
-            throw "cargo check failed with exit code $LASTEXITCODE."
+            throw "cargo test failed with exit code $LASTEXITCODE."
+          }
+
+      - name: Run cargo clippy
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo clippy failed with exit code $LASTEXITCODE."
           }
 
   build:

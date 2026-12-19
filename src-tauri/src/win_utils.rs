@@ -3,9 +3,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 #[cfg(windows)]
-pub const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-#[cfg(windows)]
 const MAIN_WINDOW_PROP: &str = "AutorunGuard.MainWindow";
 
 /// Holds a process-wide named mutex on Windows to prevent multiple instances
@@ -180,15 +177,8 @@ fn focus_existing_window() {
     }
 }
 
-/// Resolves an executable inside `%SystemRoot%\System32` (preventing PATH/CWD hijacking).
-pub fn system32_exe(relative_path: &str) -> PathBuf {
-    let root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    root.join("System32").join(relative_path)
-}
-
 /// Resolves an executable inside `%SystemRoot%` (e.g. `explorer.exe`).
+#[cfg(windows)]
 pub fn windows_exe(exe_name: &str) -> PathBuf {
     let root = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
@@ -449,6 +439,7 @@ fn extract_existing_path(command: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(windows)]
 pub fn current_exe_string() -> Option<String> {
     std::env::current_exe()
         .ok()

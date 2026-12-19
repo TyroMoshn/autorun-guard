@@ -164,8 +164,11 @@ pub struct StartupEntry {
     pub original_command: Option<String>,
     pub location: String,
     pub source: SourceKind,
+    #[serde(default)]
     pub source_label: String,
+    #[serde(default)]
     pub source_category: String,
+    #[serde(default)]
     pub requires_admin: bool,
     pub status: EntryStatus,
     pub present_in_system: bool,
@@ -293,6 +296,8 @@ pub struct GuardSettings {
     pub minimize_to_tray: bool,
     #[serde(default)]
     pub language: Option<String>,
+    #[serde(default)]
+    pub theme: Option<String>,
 }
 
 impl Default for GuardSettings {
@@ -300,10 +305,11 @@ impl Default for GuardSettings {
         Self {
             guard_enabled: true,
             auto_block_new: true,
-            poll_interval_secs: 2,
+            poll_interval_secs: 5,
             scan_scheduled_tasks: true,
             minimize_to_tray: true,
             language: None,
+            theme: Some("system".to_string()),
         }
     }
 }

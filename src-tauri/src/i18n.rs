@@ -114,11 +114,9 @@ fn registry() -> &'static LocaleRegistry {
                 .iter()
                 .filter(|k| messages.contains_key(*k))
                 .count();
-            let completeness = if total_keys == 0 {
-                100
-            } else {
-                ((translated_keys * 100) / total_keys).min(100) as u8
-            };
+            let completeness = (translated_keys * 100)
+                .checked_div(total_keys)
+                .map_or(100, |v| v.min(100) as u8);
             let is_complete = total_keys > 0 && translated_keys == total_keys;
 
             let info = LocaleInfo {

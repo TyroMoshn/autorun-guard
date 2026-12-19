@@ -75,15 +75,15 @@
     <!-- Navigation & Filters -->
     <nav class="toolbar">
       <div class="tabs" role="tablist">
-        <button class="tab active" data-tab="all" data-i18n="tab.all">All</button>
-        <button class="tab" data-tab="allowed" data-i18n="tab.allowed">Whitelist</button>
-        <button class="tab" data-tab="disabled" data-i18n="tab.disabled">Disabled</button>
-        <button class="tab" data-tab="quarantine">
+        <button class="tab active" role="tab" aria-selected="true" data-tab="all" data-i18n="tab.all">All</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="allowed" data-i18n="tab.allowed">Whitelist</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="disabled" data-i18n="tab.disabled">Disabled</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="quarantine">
           <span data-i18n="tab.quarantine">Quarantine</span>
           <span class="tab-count hidden" id="quarantineTabCount">0</span>
         </button>
-        <button class="tab" data-tab="events" data-i18n="tab.events">Event log</button>
-        <button class="tab" data-tab="settings" data-i18n="tab.settings">Settings</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="events" data-i18n="tab.events">Event log</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="settings" data-i18n="tab.settings">Settings</button>
       </div>
 
       <div class="filters" id="entryFilters">
@@ -102,14 +102,48 @@
           <option value="folder" data-i18n="filter.source_folder">Startup folders</option>
           <option value="task" data-i18n="filter.source_task">Task Scheduler</option>
         </select>
+        <select id="sortOrder" class="select-input">
+          <option value="status" data-i18n="filter.sort_status">Sort: Status</option>
+          <option value="name" data-i18n="filter.sort_name">Sort: Name (A–Z)</option>
+          <option value="recent" data-i18n="filter.sort_recent">Sort: Recently seen</option>
+        </select>
       </div>
     </nav>
 
     <!-- Main Content Area -->
     <main class="content">
-      <!-- Entries List View -->
-      <section id="viewEntries" class="panel">
-        <div id="entriesContainer" class="entries-list"></div>
+      <!-- Entries Master-Detail View -->
+      <section id="viewEntries" class="panel panel-entries">
+        <!-- Contextual Bulk Action Bar (visible only when >=1 item is selected) -->
+        <div id="bulkBar" class="bulk-bar hidden">
+          <div class="bulk-bar-left">
+            <strong id="bulkCountLabel">0 selected</strong>
+            <button id="btnBulkSelectAll" class="btn btn-ghost btn-sm" data-i18n="bulk.select_all">Select all</button>
+            <button id="btnBulkClear" class="btn btn-ghost btn-sm" data-i18n="bulk.clear">Clear</button>
+          </div>
+          <div class="bulk-bar-actions">
+            <button id="btnBulkAllow" class="btn btn-success btn-sm" data-i18n="bulk.allow">Allow</button>
+            <button id="btnBulkDisable" class="btn btn-amber btn-sm" data-i18n="bulk.disable">Disable</button>
+            <button id="btnBulkDelete" class="btn btn-danger btn-sm" data-i18n="bulk.delete">Delete</button>
+          </div>
+        </div>
+
+        <div class="entries-workspace">
+          <div id="entriesContainer" class="entries-list"></div>
+
+          <!-- Collapsible Right-Side Inspector Drawer -->
+          <aside id="entryInspector" class="inspector hidden" aria-label="Entry details">
+            <div class="inspector-header">
+              <div class="inspector-title-group">
+                <h3 id="inspectorName"></h3>
+                <div id="inspectorBadges" class="inspector-badges"></div>
+              </div>
+              <button id="btnCloseInspector" class="btn btn-ghost btn-sm" data-i18n-title="inspector.close" title="Close" aria-label="Close">✕</button>
+            </div>
+            <div id="inspectorBody" class="inspector-body"></div>
+            <div id="inspectorFooter" class="inspector-footer"></div>
+          </aside>
+        </div>
       </section>
 
       <!-- Event Log View -->
@@ -137,6 +171,20 @@
               </div>
             </div>
             <select id="settingLanguage" class="select-input select-language" data-i18n-aria-label="settings.language_title" aria-label="Language"></select>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-title" data-i18n="settings.theme_title">Appearance</div>
+              <div class="setting-desc" data-i18n="settings.theme_desc">
+                Follow Windows theme or choose Dark / Light mode explicitly.
+              </div>
+            </div>
+            <select id="setTheme" class="select-input select-language" data-i18n-aria-label="settings.theme_title" aria-label="Appearance">
+              <option value="system" data-i18n="settings.theme_system">System</option>
+              <option value="dark" data-i18n="settings.theme_dark">Dark</option>
+              <option value="light" data-i18n="settings.theme_light">Light</option>
+            </select>
           </div>
 
           <div class="setting-row">
@@ -196,12 +244,12 @@
 
           <div class="setting-row">
             <div>
-              <div class="setting-title" data-i18n="settings.poll_interval_title">Registry and folder check interval (sec.)</div>
+              <div class="setting-title" data-i18n="settings.poll_interval_title">Fallback check interval (sec.)</div>
               <div class="setting-desc" data-i18n="settings.poll_interval_desc">
-                How often the guard compares startup locations against the Whitelist (1 to 60 sec.).
+                Registry and Startup folders react instantly via OS events; this interval controls periodic fallback and Task Scheduler checks (1 to 60 sec.).
               </div>
             </div>
-            <input type="number" id="setPollInterval" class="input-number" min="1" max="60" value="2" />
+            <input type="number" id="setPollInterval" class="input-number" min="1" max="60" value="5" />
           </div>
         </div>
 
@@ -212,7 +260,9 @@
           </div>
           <div class="settings-buttons">
             <button id="btnOpenDataDir" class="btn btn-ghost" data-i18n="settings.open_data_dir">Open folder</button>
-            <button id="btnExportJson" class="btn btn-ghost" data-i18n="settings.export_json">Export Whitelist (JSON)</button>
+            <button id="btnImportJson" class="btn btn-ghost" data-i18n="settings.import_json">Import JSON</button>
+            <button id="btnExportJson" class="btn btn-ghost" data-i18n="settings.export_json">Export JSON</button>
+            <input type="file" id="importJsonInput" accept=".json,application/json" class="hidden" />
           </div>
         </div>
       </section>

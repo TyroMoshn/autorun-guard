@@ -1,8 +1,146 @@
 use crate::models::{params_map, AppError, ScannedEntry, SourceKind, StartupEntry};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 pub const SELF_AUTORUN_NAME: &str = "AutorunGuard";
 pub const SELF_TASK_LOCATION: &str = r"\AutorunGuard";
+
+/// Validates that an entry ID contains only ASCII alphanumeric characters, `-`, or `_`.
+/// Prevents path traversal (`..`, `/`, `\`, `:`) when constructing quarantine filenames.
+pub fn is_safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn component_eq_ci(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn path_starts_with_ci(path: &Path, base: &Path) -> bool {
+    let mut p_it = path.components();
+    for b in base.components() {
+        let Some(p) = p_it.next() else {
+            return false;
+        };
+        if !component_eq_ci(p.as_os_str(), b.as_os_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks that `path` exists, canonicalizes cleanly, and lives strictly inside `dir`
+/// (case-insensitive on Windows). Rejects `..` escapes, symlinks pointing outside `dir`,
+/// and `dir` itself.
+pub fn is_path_within(path: &Path, dir: &Path) -> bool {
+    let (Ok(canon_dir), Ok(canon_path)) = (std::fs::canonicalize(dir), std::fs::canonicalize(path))
+    else {
+        return false;
+    };
+    if !path_starts_with_ci(&canon_path, &canon_dir) {
+        return false;
+    }
+    // Require strictly inside `dir`, not equal to `dir` itself.
+    canon_path.components().count() > canon_dir.components().count()
+}
+
+/// Validates a quarantine path string (for both existing and non-existing files during import).
+pub fn is_quarantine_path_allowed(qpath: &str, quarantine_dir: &Path) -> bool {
+    let p = Path::new(qpath);
+    if p.components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    if std::fs::symlink_metadata(p).is_ok() {
+        return is_path_within(p, quarantine_dir);
+    }
+    let (Some(parent), Some(file_name)) = (p.parent(), p.file_name()) else {
+        return false;
+    };
+    if file_name.is_empty() {
+        return false;
+    }
+    let (Ok(canon_dir), Ok(canon_parent)) = (
+        std::fs::canonicalize(quarantine_dir),
+        std::fs::canonicalize(parent),
+    ) else {
+        return false;
+    };
+    path_starts_with_ci(&canon_parent, &canon_dir)
+}
+
+fn startup_folder_for_source(source: &SourceKind) -> Option<PathBuf> {
+    match source {
+        SourceKind::StartupFolderUser => std::env::var("APPDATA").ok().map(|appdata| {
+            PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("Startup")
+        }),
+        SourceKind::StartupFolderAllUsers => std::env::var("ProgramData").ok().map(|programdata| {
+            PathBuf::from(programdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("Startup")
+        }),
+        _ => None,
+    }
+}
+
+/// Validates that a `StartupFolderUser` / `StartupFolderAllUsers` location resides inside
+/// the corresponding real Windows Startup folder (without parent traversal or symlink escape).
+pub fn is_startup_location_allowed(source: &SourceKind, location: &str) -> bool {
+    let Some(allowed_dir) = startup_folder_for_source(source) else {
+        return false;
+    };
+    let loc = Path::new(location);
+    if loc
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    let Some(file_name) = loc.file_name() else {
+        return false;
+    };
+    if file_name.is_empty() {
+        return false;
+    }
+    if std::fs::symlink_metadata(loc).is_ok() {
+        return is_path_within(loc, &allowed_dir);
+    }
+    let Some(parent) = loc.parent() else {
+        return false;
+    };
+    let (Ok(canon_dir), Ok(canon_parent)) = (
+        std::fs::canonicalize(&allowed_dir),
+        std::fs::canonicalize(parent),
+    ) else {
+        return false;
+    };
+    path_starts_with_ci(&canon_parent, &canon_dir)
+}
+
+fn invalid_path_error(detail: String) -> AppError {
+    AppError::with_params(
+        "internal_error",
+        detail.clone(),
+        params_map([("detail", detail)]),
+    )
+}
 
 /// Disables or quarantines a startup entry in Windows so it cannot run at next boot/logon.
 /// Returns `Ok(Some(quarantine_path))` when a startup folder file was moved to quarantine.
@@ -27,7 +165,7 @@ pub fn disable_or_quarantine(
                 Ok(Some(qpath))
             }
             SourceKind::ScheduledTask => {
-                set_scheduled_task_enabled(&entry.location, false)?;
+                crate::tasks_com::set_task_enabled(&entry.location, false)?;
                 Ok(None)
             }
         }
@@ -41,8 +179,8 @@ pub fn disable_or_quarantine(
 }
 
 /// Permanently deletes an entry from Windows (registry value, startup file + quarantine artifact,
-/// or Scheduled Task via `schtasks /Delete`).
-pub fn delete_permanently(entry: &StartupEntry) -> Result<(), AppError> {
+/// or Scheduled Task via native COM API).
+pub fn delete_permanently(entry: &StartupEntry, quarantine_dir: &Path) -> Result<(), AppError> {
     #[cfg(windows)]
     {
         match entry.source {
@@ -55,6 +193,12 @@ pub fn delete_permanently(entry: &StartupEntry) -> Result<(), AppError> {
                 delete_registry_value(&entry.source, &entry.name)?;
             }
             SourceKind::StartupFolderUser | SourceKind::StartupFolderAllUsers => {
+                if !is_startup_location_allowed(&entry.source, &entry.location) {
+                    return Err(invalid_path_error(format!(
+                        "Refusing to delete path outside Startup folder: {}",
+                        entry.location
+                    )));
+                }
                 let active_path = Path::new(&entry.location);
                 if active_path.exists() {
                     std::fs::remove_file(active_path).map_err(|e| {
@@ -68,10 +212,10 @@ pub fn delete_permanently(entry: &StartupEntry) -> Result<(), AppError> {
                         )
                     })?;
                 }
-                delete_quarantined_artifact(entry)?;
+                delete_quarantined_artifact(entry, quarantine_dir)?;
             }
             SourceKind::ScheduledTask => {
-                delete_scheduled_task(&entry.location)?;
+                crate::tasks_com::delete_task(&entry.location)?;
             }
         }
         Ok(())
@@ -79,12 +223,12 @@ pub fn delete_permanently(entry: &StartupEntry) -> Result<(), AppError> {
 
     #[cfg(not(windows))]
     {
-        delete_quarantined_artifact(entry)
+        delete_quarantined_artifact(entry, quarantine_dir)
     }
 }
 
 /// Restores or re-enables a startup entry in Windows.
-pub fn enable_or_restore(entry: &StartupEntry) -> Result<(), AppError> {
+pub fn enable_or_restore(entry: &StartupEntry, quarantine_dir: &Path) -> Result<(), AppError> {
     #[cfg(windows)]
     {
         match entry.source {
@@ -100,24 +244,34 @@ pub fn enable_or_restore(entry: &StartupEntry) -> Result<(), AppError> {
                 entry.reg_value_type.as_deref(),
             ),
             SourceKind::StartupFolderUser | SourceKind::StartupFolderAllUsers => {
-                restore_startup_file(entry)
+                restore_startup_file(entry, quarantine_dir)
             }
-            SourceKind::ScheduledTask => set_scheduled_task_enabled(&entry.location, true),
+            SourceKind::ScheduledTask => {
+                crate::tasks_com::set_task_enabled(&entry.location, true)
+            }
         }
     }
 
     #[cfg(not(windows))]
     {
-        let _ = entry;
+        let _ = (entry, quarantine_dir);
         Ok(())
     }
 }
 
-/// Removes a quarantined startup folder file from disk if it exists.
-pub fn delete_quarantined_artifact(entry: &StartupEntry) -> Result<(), AppError> {
+/// Removes a quarantined startup folder file from disk if it exists and is contained in `quarantine_dir`.
+pub fn delete_quarantined_artifact(
+    entry: &StartupEntry,
+    quarantine_dir: &Path,
+) -> Result<(), AppError> {
     if let Some(qpath) = &entry.quarantine_path {
         let p = Path::new(qpath);
-        if p.exists() {
+        if std::fs::symlink_metadata(p).is_ok() {
+            if !is_path_within(p, quarantine_dir) {
+                return Err(invalid_path_error(format!(
+                    "Refusing to delete quarantined path outside quarantine directory: {qpath}"
+                )));
+            }
             std::fs::remove_file(p).map_err(|e| {
                 let detail = e.to_string();
                 AppError::with_params(
@@ -155,7 +309,7 @@ pub fn is_self_hkcu_autostart_enabled() -> bool {
 
 /// Adds or removes AutorunGuard autostart.
 /// When running as Administrator and enabling, creates a HighestAvailable logon task
-/// in Task Scheduler so AutorunGuard restarts elevated without a UAC prompt.
+/// in Task Scheduler via COM so AutorunGuard restarts elevated without a UAC prompt.
 /// Otherwise falls back to `HKCU\...\Run`.
 pub fn set_self_autostart(enable: bool) -> Result<Option<ScannedEntry>, AppError> {
     #[cfg(windows)]
@@ -172,7 +326,11 @@ pub fn set_self_autostart(enable: bool) -> Result<Option<ScannedEntry>, AppError
             let command = format!("\"{}\" --minimized", exe);
 
             if crate::win_utils::is_elevated() {
-                create_elevated_self_task(&command)?;
+                crate::tasks_com::create_elevated_logon_task(
+                    SELF_AUTORUN_NAME,
+                    &exe,
+                    "--minimized",
+                )?;
                 // Remove any legacy HKCU\Run entry to avoid double launch.
                 let _ = delete_registry_value(&SourceKind::RegistryHkcuRun, SELF_AUTORUN_NAME);
                 Ok(Some(ScannedEntry {
@@ -185,6 +343,12 @@ pub fn set_self_autostart(enable: bool) -> Result<Option<ScannedEntry>, AppError
                     content_hash: None,
                 }))
             } else {
+                if crate::tasks_com::task_exists(SELF_TASK_LOCATION) {
+                    return Err(AppError::new(
+                        "self_autostart_admin_required",
+                        "Administrator rights are required to manage the elevated AutorunGuard scheduled task",
+                    ));
+                }
                 write_registry_value(
                     &SourceKind::RegistryHkcuRun,
                     SELF_AUTORUN_NAME,
@@ -202,9 +366,16 @@ pub fn set_self_autostart(enable: bool) -> Result<Option<ScannedEntry>, AppError
                 }))
             }
         } else {
+            let task_present = crate::tasks_com::task_exists(SELF_TASK_LOCATION);
+            if task_present && !crate::win_utils::is_elevated() {
+                return Err(AppError::new(
+                    "self_autostart_admin_required",
+                    "Administrator rights are required to remove the elevated AutorunGuard scheduled task",
+                ));
+            }
             let _ = delete_registry_value(&SourceKind::RegistryHkcuRun, SELF_AUTORUN_NAME);
-            if crate::win_utils::is_elevated() {
-                let _ = delete_scheduled_task(SELF_TASK_LOCATION);
+            if task_present {
+                crate::tasks_com::delete_task(SELF_TASK_LOCATION)?;
             }
             Ok(None)
         }
@@ -356,10 +527,24 @@ fn quarantine_startup_file(
     entry: &StartupEntry,
     quarantine_dir: &Path,
 ) -> Result<String, AppError> {
+    if !is_safe_id(&entry.id) {
+        return Err(invalid_path_error(format!(
+            "Unsafe entry id for quarantine: {}",
+            entry.id
+        )));
+    }
+    if !is_startup_location_allowed(&entry.source, &entry.location) {
+        return Err(invalid_path_error(format!(
+            "Refusing to quarantine path outside Startup folder: {}",
+            entry.location
+        )));
+    }
+
     let src = Path::new(&entry.location);
     if !src.exists() {
         if let Some(existing_q) = &entry.quarantine_path {
-            if Path::new(existing_q).exists() {
+            let eq = Path::new(existing_q);
+            if eq.exists() && is_path_within(eq, quarantine_dir) {
                 return Ok(existing_q.clone());
             }
         }
@@ -370,39 +555,69 @@ fn quarantine_startup_file(
         ));
     }
 
-    let _ = std::fs::create_dir_all(quarantine_dir);
+    std::fs::create_dir_all(quarantine_dir).map_err(|e| {
+        let detail = e.to_string();
+        AppError::with_params(
+            "quarantine_copy_failed",
+            format!("Failed to prepare quarantine directory: {detail}"),
+            params_map([("detail", detail)]),
+        )
+    })?;
     let safe_name = entry
         .name
         .replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
     // Append `.quarantined` so accidentally double-clicking in Explorer won't execute it.
     let dest = quarantine_dir.join(format!("{}_{}.quarantined", entry.id, safe_name));
+    let nonce = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let tmp_dest = quarantine_dir.join(format!(
+        "{}_{}.{}_{}.quarantined.tmp",
+        entry.id,
+        safe_name,
+        std::process::id(),
+        nonce
+    ));
 
-    if std::fs::rename(src, &dest).is_err() {
-        std::fs::copy(src, &dest).map_err(|e| {
-            let detail = e.to_string();
-            AppError::with_params(
-                "quarantine_copy_failed",
-                format!("Failed to copy file to quarantine: {detail}"),
-                params_map([("detail", detail)]),
-            )
-        })?;
-        std::fs::remove_file(src).map_err(|e| {
-            let detail = e.to_string();
-            AppError::with_params(
-                "startup_file_delete_failed",
-                format!(
-                    "Failed to delete original startup file (administrator rights may be required): {detail}"
-                ),
-                params_map([("detail", detail)]),
-            )
-        })?;
+    // Copy to a unique sibling temp file first so a failed delete of `src` never destroys
+    // a pre-existing `dest` quarantine backup.
+    std::fs::copy(src, &tmp_dest).map_err(|e| {
+        let detail = e.to_string();
+        AppError::with_params(
+            "quarantine_copy_failed",
+            format!("Failed to copy file to quarantine: {detail}"),
+            params_map([("detail", detail)]),
+        )
+    })?;
+    if let Err(e) = std::fs::remove_file(src) {
+        let _ = std::fs::remove_file(&tmp_dest);
+        let detail = e.to_string();
+        return Err(AppError::with_params(
+            "startup_file_delete_failed",
+            format!(
+                "Failed to delete original startup file (administrator rights may be required): {detail}"
+            ),
+            params_map([("detail", detail)]),
+        ));
     }
+    std::fs::rename(&tmp_dest, &dest).map_err(|e| {
+        let detail = e.to_string();
+        AppError::with_params(
+            "quarantine_copy_failed",
+            format!("Failed to finalize quarantined file: {detail}"),
+            params_map([("detail", detail)]),
+        )
+    })?;
 
     Ok(dest.to_string_lossy().to_string())
 }
 
 #[cfg(windows)]
-fn restore_startup_file(entry: &StartupEntry) -> Result<(), AppError> {
+fn restore_startup_file(entry: &StartupEntry, quarantine_dir: &Path) -> Result<(), AppError> {
+    if !is_startup_location_allowed(&entry.source, &entry.location) {
+        return Err(invalid_path_error(format!(
+            "Refusing to restore startup file outside Startup folder: {}",
+            entry.location
+        )));
+    }
     let dest = Path::new(&entry.location);
     if dest.exists() {
         return Ok(());
@@ -421,6 +636,11 @@ fn restore_startup_file(entry: &StartupEntry) -> Result<(), AppError> {
             params_map([("path", qpath.clone())]),
         ));
     }
+    if !is_path_within(src, quarantine_dir) {
+        return Err(invalid_path_error(format!(
+            "Refusing to restore file outside quarantine directory: {qpath}"
+        )));
+    }
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -434,148 +654,6 @@ fn restore_startup_file(entry: &StartupEntry) -> Result<(), AppError> {
             )
         })?;
         let _ = std::fs::remove_file(src);
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn validate_task_name(task_full_name: &str) -> Result<(), AppError> {
-    let trimmed = task_full_name.trim();
-    if trimmed.is_empty()
-        || !trimmed.starts_with('\\')
-        || trimmed.starts_with('/')
-        || trimmed.starts_with('-')
-        || trimmed.contains('\0')
-        || trimmed.contains('\r')
-        || trimmed.contains('\n')
-    {
-        let detail = format!("Invalid scheduled task name: '{task_full_name}'");
-        return Err(AppError::with_params(
-            "internal_error",
-            detail.clone(),
-            params_map([("detail", detail)]),
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn set_scheduled_task_enabled(task_full_name: &str, enable: bool) -> Result<(), AppError> {
-    use crate::win_utils::{system32_exe, CREATE_NO_WINDOW};
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-
-    validate_task_name(task_full_name)?;
-
-    let flag = if enable { "/ENABLE" } else { "/DISABLE" };
-    let output = Command::new(system32_exe("schtasks.exe"))
-        .args(["/Change", "/TN", task_full_name, flag])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| {
-            let detail = e.to_string();
-            AppError::with_params(
-                "schtasks_spawn_failed",
-                format!("Failed to launch schtasks.exe: {detail}"),
-                params_map([("detail", detail)]),
-            )
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
-        return Err(AppError::with_params(
-            "schtasks_failed",
-            format!(
-                "schtasks failed for '{task_full_name}' (administrator rights may be required): {detail}"
-            ),
-            params_map([("task", task_full_name.to_string()), ("detail", detail)]),
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn delete_scheduled_task(task_full_name: &str) -> Result<(), AppError> {
-    use crate::win_utils::{system32_exe, CREATE_NO_WINDOW};
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-
-    validate_task_name(task_full_name)?;
-
-    let output = Command::new(system32_exe("schtasks.exe"))
-        .args(["/Delete", "/TN", task_full_name, "/F"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| {
-            let detail = e.to_string();
-            AppError::with_params(
-                "schtasks_spawn_failed",
-                format!("Failed to launch schtasks.exe: {detail}"),
-                params_map([("detail", detail)]),
-            )
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
-        // If task is already gone, treat deletion as idempotent success.
-        let lower = detail.to_lowercase();
-        if lower.contains("cannot find") || lower.contains("не удается найти") || lower.contains("не удаётся найти") {
-            return Ok(());
-        }
-        return Err(AppError::with_params(
-            "schtasks_delete_failed",
-            format!(
-                "Failed to delete scheduled task '{task_full_name}' (administrator rights may be required): {detail}"
-            ),
-            params_map([("task", task_full_name.to_string()), ("detail", detail)]),
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn create_elevated_self_task(command: &str) -> Result<(), AppError> {
-    use crate::win_utils::{system32_exe, CREATE_NO_WINDOW};
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-
-    let output = Command::new(system32_exe("schtasks.exe"))
-        .args([
-            "/Create",
-            "/TN",
-            SELF_TASK_LOCATION,
-            "/TR",
-            command,
-            "/SC",
-            "ONLOGON",
-            "/RL",
-            "HIGHEST",
-            "/F",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| {
-            let detail = e.to_string();
-            AppError::with_params(
-                "schtasks_spawn_failed",
-                format!("Failed to launch schtasks.exe: {detail}"),
-                params_map([("detail", detail)]),
-            )
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
-        return Err(AppError::with_params(
-            "self_autostart_task_failed",
-            format!("Failed to create AutorunGuard autostart task: {detail}"),
-            params_map([("detail", detail)]),
-        ));
     }
     Ok(())
 }

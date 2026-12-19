@@ -6,6 +6,8 @@ mod i18n;
 mod models;
 mod scanner;
 mod storage;
+mod tasks_com;
+mod watcher;
 mod win_utils;
 
 use guard::GuardEngine;
@@ -107,6 +109,18 @@ async fn delete_entry(engine: State<'_, GuardEngine>, id: String) -> Result<UiSn
 }
 
 #[tauri::command]
+async fn bulk_action(
+    engine: State<'_, GuardEngine>,
+    ids: Vec<String>,
+    action: String,
+) -> Result<UiSnapshot, AppError> {
+    let eng = engine.inner().clone();
+    tokio::task::spawn_blocking(move || eng.bulk_action(ids, &action))
+        .await
+        .map_err(|e| internal_join_err("Bulk action failed", e))?
+}
+
+#[tauri::command]
 async fn accept_tampered(
     engine: State<'_, GuardEngine>,
     id: String,
@@ -181,6 +195,21 @@ async fn clear_events(engine: State<'_, GuardEngine>) -> Result<UiSnapshot, AppE
 #[tauri::command]
 fn export_whitelist(engine: State<'_, GuardEngine>) -> Result<String, AppError> {
     engine.export_json()
+}
+
+#[tauri::command]
+async fn import_whitelist(
+    app: AppHandle,
+    engine: State<'_, GuardEngine>,
+    json: String,
+) -> Result<UiSnapshot, AppError> {
+    let eng = engine.inner().clone();
+    let snapshot = tokio::task::spawn_blocking(move || eng.import_json(&json))
+        .await
+        .map_err(|e| internal_join_err("Failed to import whitelist", e))??;
+
+    apply_locale_to_chrome(&app, &snapshot.active_locale);
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -303,7 +332,7 @@ fn main() {
             });
             apply_locale_to_chrome(app.handle(), &initial_locale);
 
-            // Start real-time autorun monitoring loop.
+            // Start real-time event-driven + fallback autorun monitoring loop.
             engine.start_background_watcher(app.handle().clone());
             Ok(())
         })
@@ -338,6 +367,7 @@ fn main() {
             disable_entry,
             block_entry,
             delete_entry,
+            bulk_action,
             accept_tampered,
             restore_tampered,
             cleanup_missing_entries,
@@ -346,6 +376,7 @@ fn main() {
             toggle_self_autostart,
             clear_events,
             export_whitelist,
+            import_whitelist,
             open_data_folder,
             relaunch_as_admin,
         ])

@@ -1,49 +1,63 @@
 use crate::models::{ScannedEntry, SourceKind};
 
+pub struct ScanResult {
+    pub entries: Vec<ScannedEntry>,
+    pub tasks_scanned: bool,
+}
+
 /// Scans all supported Windows 10/11 autostart locations.
-/// When `include_scheduled_tasks` is false, skips the slower Task Scheduler query
-/// (useful for fast Registry + Startup Folder polling ticks).
-pub fn scan_all(include_scheduled_tasks: bool) -> Vec<ScannedEntry> {
+/// When `include_scheduled_tasks` is false, skips Task Scheduler enumeration
+/// (used for fast event-driven Registry + Startup Folder scans).
+pub fn scan_all(include_scheduled_tasks: bool) -> ScanResult {
     #[cfg(windows)]
     {
         let mut results = Vec::new();
         scan_registry_all(&mut results);
         scan_startup_folders(&mut results);
+        let mut tasks_scanned = false;
         if include_scheduled_tasks {
-            scan_scheduled_tasks(&mut results);
+            if let Some(tasks) = crate::tasks_com::scan_scheduled_tasks() {
+                results.extend(tasks);
+                tasks_scanned = true;
+            }
         }
-        results
+        ScanResult {
+            entries: results,
+            tasks_scanned,
+        }
     }
 
     #[cfg(not(windows))]
     {
-        let _ = include_scheduled_tasks;
-        vec![
-            ScannedEntry {
-                name: "SecurityHealth".to_string(),
-                command: r"%windir%\system32\SecurityHealthSystray.exe".to_string(),
-                location: r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run".to_string(),
-                source: SourceKind::RegistryHklmRun,
-                enabled_in_system: true,
-                reg_value_type: Some("REG_EXPAND_SZ".to_string()),
-                content_hash: None,
-            },
-            ScannedEntry {
-                name: "Discord".to_string(),
-                command: r#""C:\Users\User\AppData\Local\Discord\Update.exe" --processStart Discord.exe"#
-                    .to_string(),
-                location: r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".to_string(),
-                source: SourceKind::RegistryHkcuRun,
-                enabled_in_system: true,
-                reg_value_type: Some("REG_SZ".to_string()),
-                content_hash: None,
-            },
-        ]
+        ScanResult {
+            entries: vec![
+                ScannedEntry {
+                    name: "SecurityHealth".to_string(),
+                    command: r"%windir%\system32\SecurityHealthSystray.exe".to_string(),
+                    location: r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run".to_string(),
+                    source: SourceKind::RegistryHklmRun,
+                    enabled_in_system: true,
+                    reg_value_type: Some("REG_EXPAND_SZ".to_string()),
+                    content_hash: None,
+                },
+                ScannedEntry {
+                    name: "Discord".to_string(),
+                    command: r#""C:\Users\User\AppData\Local\Discord\Update.exe" --processStart Discord.exe"#
+                        .to_string(),
+                    location: r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".to_string(),
+                    source: SourceKind::RegistryHkcuRun,
+                    enabled_in_system: true,
+                    reg_value_type: Some("REG_SZ".to_string()),
+                    content_hash: None,
+                },
+            ],
+            tasks_scanned: include_scheduled_tasks,
+        }
     }
 }
 
 /// Reads Windows Task Manager's `StartupApproved` map for a given hive and subkey.
-/// Returns a lowercase name -> is_disabled map (odd first byte means disabled in Task Manager).
+/// Returns a lowercase name -> is_disabled set (odd first byte means disabled in Task Manager).
 #[cfg(windows)]
 fn read_startup_approved_disabled(
     hive: winreg::HKEY,
@@ -154,12 +168,44 @@ fn scan_registry_all(out: &mut Vec<ScannedEntry>) {
     }
 }
 
+/// Computes SHA-256 of a startup file with an in-memory `(len, modified)` cache
+/// to avoid redundant disk reads on unchanged files.
 #[cfg(windows)]
-fn compute_file_sha256(path: &std::path::Path) -> Option<String> {
+fn compute_file_sha256_cached(path: &std::path::Path) -> Option<String> {
     use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
     use std::io::Read;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, SystemTime};
 
+    type CacheMap = HashMap<PathBuf, (u64, SystemTime, String)>;
+    static HASH_CACHE: OnceLock<Mutex<CacheMap>> = OnceLock::new();
+
+    // Open the file first so metadata and hashed bytes always come from the same file handle.
     let mut file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    let len = meta.len();
+    // Skip caching when mtime is missing, in the future, or within the last 2 seconds
+    // (guards against coarse filesystem timestamp granularity and concurrent edits).
+    let cacheable_mtime = meta.modified().ok().filter(|mtime| {
+        SystemTime::now()
+            .duration_since(*mtime)
+            .map(|age| age >= Duration::from_secs(2))
+            .unwrap_or(false)
+    });
+
+    let cache = HASH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(mtime) = cacheable_mtime {
+        if let Ok(guard) = cache.lock() {
+            if let Some((c_len, c_mtime, c_hash)) = guard.get(path) {
+                if *c_len == len && *c_mtime == mtime {
+                    return Some(c_hash.clone());
+                }
+            }
+        }
+    }
+
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 16384];
     loop {
@@ -170,7 +216,19 @@ fn compute_file_sha256(path: &std::path::Path) -> Option<String> {
         hasher.update(&buf[..n]);
     }
     let digest = hasher.finalize();
-    Some(digest.iter().map(|b| format!("{:02x}", b)).collect())
+    let hex: String = digest.iter().map(|b| format!("{:02x}", b)).collect();
+
+    if let Some(mtime) = cacheable_mtime {
+        if let Ok(mut guard) = cache.lock() {
+            // Cap cache growth in long-running sessions.
+            if guard.len() > 256 {
+                guard.clear();
+            }
+            guard.insert(path.to_path_buf(), (len, mtime, hex.clone()));
+        }
+    }
+
+    Some(hex)
 }
 
 #[cfg(windows)]
@@ -221,7 +279,7 @@ fn scan_startup_folders(out: &mut Vec<ScannedEntry>) {
                     continue;
                 }
                 let enabled_in_system = !disabled_set.contains(&file_name.to_lowercase());
-                let content_hash = compute_file_sha256(&path);
+                let content_hash = compute_file_sha256_cached(&path);
 
                 out.push(ScannedEntry {
                     name: file_name,
@@ -234,115 +292,5 @@ fn scan_startup_folders(out: &mut Vec<ScannedEntry>) {
                 });
             }
         }
-    }
-}
-
-#[cfg(windows)]
-fn scan_scheduled_tasks(out: &mut Vec<ScannedEntry>) {
-    use crate::win_utils::{system32_exe, CREATE_NO_WINDOW};
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-
-    // Query tasks that trigger at Logon or System Startup (both Exec and ComHandler actions).
-    let ps_script = r#"
-$ErrorActionPreference = 'SilentlyContinue'
-$tasks = Get-ScheduledTask | Where-Object {
-    $_.TaskPath -notlike '\Microsoft\Windows\*' -and
-    ($_.Triggers | Where-Object {
-        $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -or
-        $_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger'
-    })
-} | ForEach-Object {
-    $cmds = @()
-    foreach ($a in $_.Actions) {
-        if ($a.Execute) {
-            $cmds += ($a.Execute + ' ' + $a.Arguments).Trim()
-        } elseif ($a.ClassId) {
-            $cmds += ('COM:' + $a.ClassId)
-        }
-    }
-    [PSCustomObject]@{
-        TaskPath = $_.TaskPath
-        TaskName = $_.TaskName
-        State = $_.State.ToString()
-        Command = ($cmds -join '; ')
-    }
-}
-if ($tasks) {
-    $tasks | ConvertTo-Json -Compress
-}
-"#;
-
-    let ps_exe = system32_exe(r"WindowsPowerShell\v1.0\powershell.exe");
-    let output = Command::new(ps_exe)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            ps_script,
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-
-    let Ok(output) = output else {
-        return;
-    };
-    if !output.status.success() {
-        return;
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if stdout.is_empty() {
-        return;
-    }
-
-    let parsed: serde_json::Value = match serde_json::from_str(&stdout) {
-        Ok(v) => v,
-        Err(_) => return,
-    };
-
-    let items: Vec<&serde_json::Value> = match &parsed {
-        serde_json::Value::Array(arr) => arr.iter().collect(),
-        serde_json::Value::Object(_) => vec![&parsed],
-        _ => Vec::new(),
-    };
-
-    for item in items {
-        let task_path = item
-            .get("TaskPath")
-            .and_then(|v| v.as_str())
-            .unwrap_or("\\");
-        let task_name = item
-            .get("TaskName")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        if task_name.is_empty() {
-            continue;
-        }
-        let state = item
-            .get("State")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Ready");
-        let command = item
-            .get("Command")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        let full_task_name = format!("{}{}", task_path, task_name);
-        let enabled = !state.eq_ignore_ascii_case("Disabled");
-
-        out.push(ScannedEntry {
-            name: task_name.to_string(),
-            command,
-            location: full_task_name,
-            source: SourceKind::ScheduledTask,
-            enabled_in_system: enabled,
-            reg_value_type: None,
-            content_hash: None,
-        });
     }
 }
