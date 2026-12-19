@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-19
+
 ### Added
 - Native Windows Task Scheduler 2.0 COM integration (`tasks_com.rs`), eliminating `powershell.exe` and `schtasks.exe` subprocess calls.
 - Event-driven OS watcher (`watcher.rs`) using `RegNotifyChangeKeyValue`, `FindFirstChangeNotificationW`, and `WaitForMultipleObjects` with 250 ms debounce and `tokio::sync::Notify` wakeup.
