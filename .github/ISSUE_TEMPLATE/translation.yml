@@ -1,0 +1,32 @@
+name: Translation
+description: Complete, fix, or add a localization for AutorunGuard
+title: "[Translation]: "
+labels: ["translation"]
+body:
+  - type: input
+    id: language
+    attributes:
+      label: Language code and name
+      description: For example, `de` (German), `pt-BR` (Brazilian Portuguese), or `ja` (Japanese).
+      placeholder: de (German)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: action
+    attributes:
+      label: Type of change
+      options:
+        - Complete existing stub
+        - Fix translation
+        - Add new language
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: Describe the translation fix, note which keys are affected, or confirm you plan to open a PR.
+    validations:
+      required: true

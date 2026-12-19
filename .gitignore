@@ -4,6 +4,9 @@
 /src-tauri/gen/schemas/
 *.pdb
 
+# Local build outputs
+/dist/
+
 # Cargo lock (optional; keep committed for apps if generated)
 # Cargo.lock
 

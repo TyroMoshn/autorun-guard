@@ -1,0 +1,193 @@
+name: CI / Build
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate locale files
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $localeFiles = Get-ChildItem -LiteralPath 'locales' -Filter '*.json' | Sort-Object Name
+          if ($localeFiles.Count -eq 0) {
+            throw 'No locale JSON files found in locales/.'
+          }
+
+          $parsed = @{}
+          foreach ($file in $localeFiles) {
+            $raw = [System.IO.File]::ReadAllText($file.FullName, [System.Text.Encoding]::UTF8)
+            try {
+              $data = $raw | ConvertFrom-Json
+            } catch {
+              throw "Invalid JSON in $($file.Name): $($_.Exception.Message)"
+            }
+            if ($null -eq $data.PSObject.Properties['_meta']) {
+              throw "Missing '_meta' object in $($file.Name)."
+            }
+            if ($null -eq $data.PSObject.Properties['messages']) {
+              throw "Missing 'messages' object in $($file.Name)."
+            }
+            $parsed[$file.Name] = $data
+            Write-Host "OK: $($file.Name)"
+          }
+
+          foreach ($required in @('en.json', 'ru.json')) {
+            if (-not $parsed.ContainsKey($required)) {
+              throw "Required locale file missing: locales/$required"
+            }
+          }
+
+          $enMessages = @{}
+          foreach ($prop in $parsed['en.json'].messages.PSObject.Properties) {
+            $enMessages[$prop.Name] = [string]$prop.Value
+          }
+          $ruMessages = @{}
+          foreach ($prop in $parsed['ru.json'].messages.PSObject.Properties) {
+            $ruMessages[$prop.Name] = [string]$prop.Value
+          }
+
+          $missingInRu = @($enMessages.Keys | Where-Object { -not $ruMessages.ContainsKey($_) } | Sort-Object)
+          $extraInRu = @($ruMessages.Keys | Where-Object { -not $enMessages.ContainsKey($_) } | Sort-Object)
+
+          if ($missingInRu.Count -gt 0) {
+            throw "Keys missing in ru.json: $($missingInRu -join ', ')"
+          }
+          if ($extraInRu.Count -gt 0) {
+            throw "Extra keys in ru.json not present in en.json: $($extraInRu -join ', ')"
+          }
+
+          $placeholderRegex = [regex]'\{[a-zA-Z0-9_]+\}'
+          $mismatchCount = 0
+          foreach ($key in ($enMessages.Keys | Sort-Object)) {
+            $enParams = @($placeholderRegex.Matches($enMessages[$key]) | ForEach-Object { $_.Value } | Sort-Object -Unique)
+            $ruParams = @($placeholderRegex.Matches($ruMessages[$key]) | ForEach-Object { $_.Value } | Sort-Object -Unique)
+            $enJoined = $enParams -join ','
+            $ruJoined = $ruParams -join ','
+            if ($enJoined -ne $ruJoined) {
+              Write-Host "::error::Placeholder mismatch for '$key': en=[$enJoined] ru=[$ruJoined]"
+              $mismatchCount++
+            }
+          }
+
+          if ($mismatchCount -gt 0) {
+            throw "Found $mismatchCount placeholder mismatch(es) between en.json and ru.json."
+          }
+
+          Write-Host "Locale parity OK: $($enMessages.Count) keys match between en.json and ru.json."
+
+      - name: Check UI JavaScript syntax
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node --check ui/i18n.js
+          if ($LASTEXITCODE -ne 0) {
+            throw "node --check failed for ui/i18n.js"
+          }
+          node --check ui/app.js
+          if ($LASTEXITCODE -ne 0) {
+            throw "node --check failed for ui/app.js"
+          }
+          Write-Host "UI JS syntax OK."
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Run cargo check
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo check --manifest-path src-tauri/Cargo.toml
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo check failed with exit code $LASTEXITCODE."
+          }
+
+  build:
+    name: Build Windows x64
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 25
+    # Required for publishing GitHub Releases on v* tags.
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      # Builds the standalone release .exe directly via Cargo (fast, no tauri-cli compilation).
+      # Bundled installers (.msi / NSIS) can be added later with tauri-apps/tauri-action if desired.
+      - name: Build release binary
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --manifest-path src-tauri/Cargo.toml
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo build --release failed with exit code $LASTEXITCODE."
+          }
+
+      - name: Package binary and SHA-256 checksum
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $distDir = 'dist'
+          $exeName = 'AutorunGuard-windows-x64.exe'
+          $outExe = Join-Path $distDir $exeName
+
+          New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+          Copy-Item -LiteralPath 'src-tauri/target/release/autorun-guard.exe' -Destination $outExe -Force
+
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $outExe).Hash.ToLowerInvariant()
+          $shaLine = "$hash  $exeName`n"
+          $shaPath = Join-Path (Resolve-Path -LiteralPath $distDir).Path "$exeName.sha256"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText($shaPath, $shaLine, $utf8NoBom)
+
+          $size = (Get-Item -LiteralPath $outExe).Length
+          Write-Host ("Packaged {0} ({1:N0} bytes) SHA-256: {2}" -f $exeName, $size, $hash)
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutorunGuard-windows-x64
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/AutorunGuard-windows-x64.exe
+            dist/AutorunGuard-windows-x64.exe.sha256
