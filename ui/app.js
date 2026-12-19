@@ -5,6 +5,7 @@ let snapshot = null;
 let currentTab = "all";
 let searchQuery = "";
 let sourceFilter = "all";
+let pendingDeleteId = null;
 
 const el = {
   adminBadge: document.getElementById("adminBadge"),
@@ -25,6 +26,8 @@ const el = {
   quarantineTabCount: document.getElementById("quarantineTabCount"),
 
   entryFilters: document.getElementById("entryFilters"),
+  btnCleanupMissing: document.getElementById("btnCleanupMissing"),
+  missingCount: document.getElementById("missingCount"),
   searchInput: document.getElementById("searchInput"),
   sourceFilter: document.getElementById("sourceFilter"),
 
@@ -42,8 +45,15 @@ const el = {
   dataDirPath: document.getElementById("dataDirPath"),
   btnOpenDataDir: document.getElementById("btnOpenDataDir"),
   btnExportJson: document.getElementById("btnExportJson"),
-  btnSaveSettings: document.getElementById("btnSaveSettings"),
   btnClearEvents: document.getElementById("btnClearEvents"),
+
+  confirmModal: document.getElementById("confirmModal"),
+  confirmTitle: document.getElementById("confirmTitle"),
+  confirmBody: document.getElementById("confirmBody"),
+  confirmWarning: document.getElementById("confirmWarning"),
+  btnConfirmCancel: document.getElementById("btnConfirmCancel"),
+  btnConfirmOk: document.getElementById("btnConfirmOk"),
+
   toastContainer: document.getElementById("toastContainer"),
 };
 
@@ -53,6 +63,11 @@ function escapeHtml(str) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+function shortHash(hash) {
+  if (!hash) return "—";
+  return hash.length > 12 ? `${hash.slice(0, 12)}…` : hash;
 }
 
 function formatTime(iso) {
@@ -77,6 +92,25 @@ function showToast(message, type = "info") {
   node.textContent = message;
   el.toastContainer.appendChild(node);
   setTimeout(() => node.remove(), 4200);
+}
+
+function openDeleteConfirm(entry) {
+  pendingDeleteId = entry.id;
+  el.confirmTitle.textContent = `Удалить «${entry.name}» навсегда?`;
+  el.confirmBody.textContent = `Запись будет безвозвратно удалена из системы (${entry.location}), из Whitelist и из карантина.`;
+  if (entry.critical_hint) {
+    el.confirmWarning.textContent = `Внимание: ${entry.critical_hint}`;
+    el.confirmWarning.classList.remove("hidden");
+  } else {
+    el.confirmWarning.classList.add("hidden");
+  }
+  el.confirmModal.classList.remove("hidden");
+  el.btnConfirmCancel.focus();
+}
+
+function closeDeleteConfirm() {
+  pendingDeleteId = null;
+  el.confirmModal.classList.add("hidden");
 }
 
 function switchTab(tab) {
@@ -107,7 +141,7 @@ function statusBadge(status, presentInSystem) {
     case "Pending":
       return `<span class="badge badge-warn">Ожидает решения</span>`;
     case "Tampered":
-      return `<span class="badge badge-danger">Подмена команды!</span>`;
+      return `<span class="badge badge-danger">Подмена!</span>`;
     default:
       return `<span class="badge badge-muted">${escapeHtml(status)}</span>`;
   }
@@ -135,7 +169,7 @@ function renderEntries() {
     return true;
   });
 
-  // Sort: Blocked/Tampered/Pending first, then Allowed, then Disabled
+  // Sort: Tampered/Blocked/Pending first, then Allowed, then Disabled
   const rank = { Tampered: 0, Blocked: 1, Pending: 2, Allowed: 3, Disabled: 4 };
   filtered.sort((a, b) => {
     const r = (rank[a.status] ?? 9) - (rank[b.status] ?? 9);
@@ -151,8 +185,9 @@ function renderEntries() {
   el.entriesContainer.innerHTML = filtered
     .map((item) => {
       const statusClass = `status-${item.status.toLowerCase()}`;
+      const badgeLabel = item.critical_badge || "Системный компонент";
       const hintHtml = item.critical_hint
-        ? `<span class="hint-tag" title="${escapeHtml(item.critical_hint)}">Системный компонент</span>`
+        ? `<span class="hint-tag" title="${escapeHtml(item.critical_hint)}">${escapeHtml(badgeLabel)}</span>`
         : "";
       const adminNeedHtml =
         item.requires_admin && !snapshot.is_admin
@@ -160,23 +195,41 @@ function renderEntries() {
           : "";
 
       let diffHtml = "";
-      if (item.status === "Tampered" && item.original_command) {
-        diffHtml = `
-          <div class="tamper-diff">
-            <div><strong>Было:</strong> ${escapeHtml(item.original_command)}</div>
-            <div><strong>Стало:</strong> ${escapeHtml(item.command)}</div>
-          </div>
-        `;
+      if (item.status === "Tampered") {
+        if (item.original_command) {
+          diffHtml = `
+            <div class="tamper-diff">
+              <div><strong>Было:</strong> ${escapeHtml(item.original_command)}</div>
+              <div><strong>Стало:</strong> ${escapeHtml(item.command)}</div>
+            </div>
+          `;
+        } else if (item.original_content_hash) {
+          diffHtml = `
+            <div class="tamper-diff">
+              <div><strong>Файл изменён (SHA-256):</strong> ${escapeHtml(shortHash(item.original_content_hash))} → ${escapeHtml(shortHash(item.content_hash))}</div>
+            </div>
+          `;
+        }
       }
 
       let actionsHtml = "";
       if (item.status === "Tampered") {
+        const restoreBtn =
+          item.can_restore_original && item.original_command
+            ? `<button class="btn btn-success btn-sm" data-action="restore-tampered" data-id="${escapeHtml(item.id)}">Вернуть оригинал</button>`
+            : "";
         actionsHtml = `
-          <button class="btn btn-success btn-sm" data-action="restore-tampered" data-id="${escapeHtml(item.id)}">Вернуть оригинал</button>
+          ${restoreBtn}
           <button class="btn btn-amber btn-sm" data-action="accept-tampered" data-id="${escapeHtml(item.id)}">Принять новое</button>
-          <button class="btn btn-ghost btn-sm" data-action="delete" data-id="${escapeHtml(item.id)}" title="Удалить запись">✕</button>
+          <button class="btn btn-ghost btn-sm" data-action="delete" data-id="${escapeHtml(item.id)}" title="Удалить запись навсегда">✕</button>
         `;
-      } else if (item.status === "Blocked" || item.status === "Pending") {
+      } else if (item.status === "Pending") {
+        actionsHtml = `
+          <button class="btn btn-success btn-sm" data-action="allow" data-id="${escapeHtml(item.id)}">Разрешить</button>
+          <button class="btn btn-amber btn-sm" data-action="block" data-id="${escapeHtml(item.id)}">Заблокировать</button>
+          <button class="btn btn-danger btn-sm" data-action="delete" data-id="${escapeHtml(item.id)}">Удалить</button>
+        `;
+      } else if (item.status === "Blocked") {
         actionsHtml = `
           <button class="btn btn-success btn-sm" data-action="allow" data-id="${escapeHtml(item.id)}">Разрешить</button>
           <button class="btn btn-danger btn-sm" data-action="delete" data-id="${escapeHtml(item.id)}">Удалить</button>
@@ -202,8 +255,12 @@ function renderEntries() {
               ${adminNeedHtml}
               ${hintHtml}
             </div>
-            <div class="entry-command" data-copy="${escapeHtml(item.command)}" title="Нажмите, чтобы скопировать команду">
-              ${escapeHtml(item.command || "(нет команды)")}
+            <div class="entry-command-row">
+              <div class="entry-command">${escapeHtml(item.command || "(нет команды)")}</div>
+              <div class="entry-meta-actions">
+                <button class="mini-btn" data-action="copy" data-copy="${escapeHtml(item.command)}" title="Скопировать команду">Копировать</button>
+                <button class="mini-btn" data-action="reveal" data-id="${escapeHtml(item.id)}" title="Показать файл в Проводнике">Папка</button>
+              </div>
             </div>
             <div class="entry-location">${escapeHtml(item.location)}</div>
             ${diffHtml}
@@ -248,7 +305,9 @@ function renderSettings() {
   el.setScanTasks.checked = snapshot.settings.scan_scheduled_tasks;
   el.setMinimizeTray.checked = snapshot.settings.minimize_to_tray;
   el.setSelfAutostart.checked = snapshot.self_autostart;
-  el.setPollInterval.value = snapshot.settings.poll_interval_secs;
+  if (document.activeElement !== el.setPollInterval) {
+    el.setPollInterval.value = snapshot.settings.poll_interval_secs;
+  }
   el.dataDirPath.textContent = snapshot.data_dir;
 }
 
@@ -280,6 +339,11 @@ function render() {
   el.statQuarantine.textContent = quarantineCount;
   el.statTotal.textContent = snapshot.stats.total;
 
+  // Missing allowed cleanup button
+  const missing = snapshot.stats.missing_allowed || 0;
+  el.missingCount.textContent = missing;
+  el.btnCleanupMissing.classList.toggle("hidden", missing === 0);
+
   // Quarantine banner & tab counter
   el.alertBanner.classList.toggle("hidden", quarantineCount === 0);
   el.alertBannerCount.textContent = quarantineCount;
@@ -304,6 +368,29 @@ async function refreshSnapshot() {
   }
 }
 
+async function saveCurrentSettings(silent = false) {
+  if (!snapshot) return;
+  const poll = Math.max(1, Math.min(60, Number(el.setPollInterval.value) || 2));
+  el.setPollInterval.value = poll;
+  const updated = {
+    guard_enabled: snapshot.settings.guard_enabled,
+    auto_block_new: el.setAutoBlock.checked,
+    scan_scheduled_tasks: el.setScanTasks.checked,
+    minimize_to_tray: el.setMinimizeTray.checked,
+    poll_interval_secs: poll,
+  };
+  try {
+    snapshot = await invoke("update_settings", { settings: updated });
+    render();
+    if (!silent) {
+      showToast("Настройки сохранены", "ok");
+    }
+  } catch (err) {
+    showToast(`Ошибка сохранения: ${err}`, "block");
+    await refreshSnapshot();
+  }
+}
+
 // Event listeners
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
@@ -314,6 +401,16 @@ document.querySelectorAll(".stat-card").forEach((card) => {
 });
 
 el.btnOpenQuarantine.addEventListener("click", () => switchTab("quarantine"));
+
+el.btnCleanupMissing.addEventListener("click", async () => {
+  try {
+    snapshot = await invoke("cleanup_missing_entries");
+    render();
+    showToast("Отсутствующие записи очищены из Whitelist", "ok");
+  } catch (err) {
+    showToast(String(err), "block");
+  }
+});
 
 el.searchInput.addEventListener("input", (e) => {
   searchQuery = e.target.value;
@@ -352,6 +449,7 @@ el.toggleGuardMaster.addEventListener("change", async (e) => {
     );
   } catch (err) {
     showToast(`Не удалось обновить статус: ${err}`, "block");
+    await refreshSnapshot();
   }
 });
 
@@ -364,26 +462,42 @@ el.btnElevate.addEventListener("click", async () => {
 });
 
 el.entriesContainer.addEventListener("click", async (e) => {
-  const copyTarget = e.target.closest("[data-copy]");
-  if (copyTarget) {
-    const text = copyTarget.dataset.copy;
+  const btn = e.target.closest("button[data-action]");
+  if (!btn) return;
+  const { action, id } = btn.dataset;
+
+  if (action === "copy") {
+    const text = btn.dataset.copy;
     if (text && navigator.clipboard) {
       navigator.clipboard.writeText(text).then(() => showToast("Команда скопирована", "ok"));
     }
     return;
   }
 
-  const btn = e.target.closest("button[data-action]");
-  if (!btn) return;
-  const { action, id } = btn.dataset;
+  if (action === "reveal") {
+    try {
+      await invoke("open_entry_location", { id });
+    } catch (err) {
+      showToast(String(err), "warn");
+    }
+    return;
+  }
+
+  if (action === "delete") {
+    const entry = snapshot?.entries.find((item) => item.id === id);
+    if (entry) {
+      openDeleteConfirm(entry);
+    }
+    return;
+  }
 
   try {
     if (action === "allow") {
       snapshot = await invoke("allow_entry", { id });
       showToast("Запись добавлена в Whitelist и восстановлена", "ok");
-    } else if (action === "delete") {
-      snapshot = await invoke("delete_entry", { id });
-      showToast("Запись удалена", "warn");
+    } else if (action === "block") {
+      snapshot = await invoke("block_entry", { id });
+      showToast("Запись заблокирована и помещена в карантин", "warn");
     } else if (action === "accept-tampered") {
       snapshot = await invoke("accept_tampered", { id });
       showToast("Новая команда принята в Whitelist", "ok");
@@ -392,6 +506,34 @@ el.entriesContainer.addEventListener("click", async (e) => {
       showToast("Оригинальная команда восстановлена", "ok");
     }
     render();
+  } catch (err) {
+    showToast(String(err), "block");
+    await refreshSnapshot();
+  }
+});
+
+el.btnConfirmCancel.addEventListener("click", closeDeleteConfirm);
+
+el.confirmModal.addEventListener("click", (e) => {
+  if (e.target === el.confirmModal) {
+    closeDeleteConfirm();
+  }
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !el.confirmModal.classList.contains("hidden")) {
+    closeDeleteConfirm();
+  }
+});
+
+el.btnConfirmOk.addEventListener("click", async () => {
+  const id = pendingDeleteId;
+  closeDeleteConfirm();
+  if (!id) return;
+  try {
+    snapshot = await invoke("delete_entry", { id });
+    render();
+    showToast("Запись удалена навсегда", "warn");
   } catch (err) {
     showToast(String(err), "block");
     await refreshSnapshot();
@@ -427,23 +569,11 @@ el.btnClearEvents.addEventListener("click", async () => {
   }
 });
 
-el.btnSaveSettings.addEventListener("click", async () => {
-  if (!snapshot) return;
-  const updated = {
-    guard_enabled: snapshot.settings.guard_enabled,
-    auto_block_new: el.setAutoBlock.checked,
-    scan_scheduled_tasks: el.setScanTasks.checked,
-    minimize_to_tray: el.setMinimizeTray.checked,
-    poll_interval_secs: Math.max(1, Math.min(60, Number(el.setPollInterval.value) || 2)),
-  };
-  try {
-    snapshot = await invoke("update_settings", { settings: updated });
-    render();
-    showToast("Настройки сохранены", "ok");
-  } catch (err) {
-    showToast(`Ошибка сохранения: ${err}`, "block");
-  }
-});
+// Auto-save settings immediately on change (no unsaved-state wipe on background refresh)
+el.setAutoBlock.addEventListener("change", () => saveCurrentSettings());
+el.setScanTasks.addEventListener("change", () => saveCurrentSettings());
+el.setMinimizeTray.addEventListener("change", () => saveCurrentSettings());
+el.setPollInterval.addEventListener("change", () => saveCurrentSettings());
 
 el.setSelfAutostart.addEventListener("change", async (e) => {
   try {

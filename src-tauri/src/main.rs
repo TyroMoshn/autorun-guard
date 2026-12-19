@@ -12,6 +12,7 @@ use models::{GuardSettings, UiSnapshot};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, State, WindowEvent};
+use win_utils::SingleInstanceGuard;
 
 #[tauri::command]
 fn get_snapshot(engine: State<'_, GuardEngine>) -> UiSnapshot {
@@ -30,49 +31,97 @@ async fn rescan_now(engine: State<'_, GuardEngine>, app: AppHandle) -> Result<Ui
 }
 
 #[tauri::command]
-fn allow_entry(engine: State<'_, GuardEngine>, id: String) -> Result<UiSnapshot, String> {
-    engine.allow_entry(&id)
+async fn allow_entry(engine: State<'_, GuardEngine>, id: String) -> Result<UiSnapshot, String> {
+    let eng = engine.inner().clone();
+    tokio::task::spawn_blocking(move || eng.allow_entry(&id))
+        .await
+        .map_err(|e| format!("Ошибка выполнения команды: {e}"))?
 }
 
 #[tauri::command]
-fn disable_entry(engine: State<'_, GuardEngine>, id: String) -> Result<UiSnapshot, String> {
-    engine.disable_entry(&id)
+async fn disable_entry(engine: State<'_, GuardEngine>, id: String) -> Result<UiSnapshot, String> {
+    let eng = engine.inner().clone();
+    tokio::task::spawn_blocking(move || eng.disable_entry(&id))
+        .await
+        .map_err(|e| format!("Ошибка выполнения команды: {e}"))?
 }
 
 #[tauri::command]
-fn delete_entry(engine: State<'_, GuardEngine>, id: String) -> Result<UiSnapshot, String> {
-    engine.delete_entry(&id)
+async fn block_entry(engine: State<'_, GuardEngine>, id: String) -> Result<UiSnapshot, String> {
+    let eng = engine.inner().clone();
+    tokio::task::spawn_blocking(move || eng.block_entry(&id))
+        .await
+        .map_err(|e| format!("Ошибка выполнения команды: {e}"))?
 }
 
 #[tauri::command]
-fn accept_tampered(engine: State<'_, GuardEngine>, id: String) -> Result<UiSnapshot, String> {
-    engine.accept_tampered(&id)
+async fn delete_entry(engine: State<'_, GuardEngine>, id: String) -> Result<UiSnapshot, String> {
+    let eng = engine.inner().clone();
+    tokio::task::spawn_blocking(move || eng.delete_entry(&id))
+        .await
+        .map_err(|e| format!("Ошибка выполнения команды: {e}"))?
 }
 
 #[tauri::command]
-fn restore_tampered(engine: State<'_, GuardEngine>, id: String) -> Result<UiSnapshot, String> {
-    engine.restore_tampered(&id)
+async fn accept_tampered(engine: State<'_, GuardEngine>, id: String) -> Result<UiSnapshot, String> {
+    let eng = engine.inner().clone();
+    tokio::task::spawn_blocking(move || eng.accept_tampered(&id))
+        .await
+        .map_err(|e| format!("Ошибка выполнения команды: {e}"))?
 }
 
 #[tauri::command]
-fn update_settings(
+async fn restore_tampered(engine: State<'_, GuardEngine>, id: String) -> Result<UiSnapshot, String> {
+    let eng = engine.inner().clone();
+    tokio::task::spawn_blocking(move || eng.restore_tampered(&id))
+        .await
+        .map_err(|e| format!("Ошибка выполнения команды: {e}"))?
+}
+
+#[tauri::command]
+async fn cleanup_missing_entries(engine: State<'_, GuardEngine>) -> Result<UiSnapshot, String> {
+    let eng = engine.inner().clone();
+    tokio::task::spawn_blocking(move || eng.cleanup_missing_entries())
+        .await
+        .map_err(|e| format!("Ошибка выполнения команды: {e}"))?
+}
+
+#[tauri::command]
+async fn open_entry_location(engine: State<'_, GuardEngine>, id: String) -> Result<(), String> {
+    let eng = engine.inner().clone();
+    tokio::task::spawn_blocking(move || eng.open_entry_location(&id))
+        .await
+        .map_err(|e| format!("Ошибка выполнения команды: {e}"))?
+}
+
+#[tauri::command]
+async fn update_settings(
     engine: State<'_, GuardEngine>,
     settings: GuardSettings,
 ) -> Result<UiSnapshot, String> {
-    engine.update_settings(settings)
+    let eng = engine.inner().clone();
+    tokio::task::spawn_blocking(move || eng.update_settings(settings))
+        .await
+        .map_err(|e| format!("Ошибка сохранения настроек: {e}"))?
 }
 
 #[tauri::command]
-fn toggle_self_autostart(
+async fn toggle_self_autostart(
     engine: State<'_, GuardEngine>,
     enable: bool,
 ) -> Result<UiSnapshot, String> {
-    engine.toggle_self_autostart(enable)
+    let eng = engine.inner().clone();
+    tokio::task::spawn_blocking(move || eng.toggle_self_autostart(enable))
+        .await
+        .map_err(|e| format!("Ошибка настройки автозапуска: {e}"))?
 }
 
 #[tauri::command]
-fn clear_events(engine: State<'_, GuardEngine>) -> Result<UiSnapshot, String> {
-    engine.clear_events()
+async fn clear_events(engine: State<'_, GuardEngine>) -> Result<UiSnapshot, String> {
+    let eng = engine.inner().clone();
+    tokio::task::spawn_blocking(move || eng.clear_events())
+        .await
+        .map_err(|e| format!("Ошибка очистки журнала: {e}"))?
 }
 
 #[tauri::command]
@@ -86,8 +135,17 @@ fn open_data_folder(engine: State<'_, GuardEngine>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn relaunch_as_admin(app: AppHandle) -> Result<(), String> {
-    win_utils::relaunch_as_admin()?;
+fn relaunch_as_admin(
+    app: AppHandle,
+    instance_guard: State<'_, SingleInstanceGuard>,
+) -> Result<(), String> {
+    // Release the single-instance mutex BEFORE launching the elevated process
+    // so the new elevated instance never exits thinking we are still running.
+    instance_guard.release();
+    if let Err(err) = win_utils::relaunch_as_admin() {
+        instance_guard.reacquire();
+        return Err(err);
+    }
     app.exit(0);
     Ok(())
 }
@@ -101,10 +159,17 @@ fn show_main_window(app: &AppHandle) {
 }
 
 fn main() {
+    let Some(instance_guard) = SingleInstanceGuard::acquire() else {
+        // Another instance is already running and has been brought to focus.
+        return;
+    };
+
     let engine = GuardEngine::new();
     let start_minimized = std::env::args().any(|arg| arg == "--minimized");
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
+        .manage(instance_guard)
         .manage(engine.clone())
         .setup(move |app| {
             // Hide window immediately if launched with --minimized (from Windows autostart).
@@ -115,9 +180,17 @@ fn main() {
             }
 
             // Build system tray menu so AutorunGuard can quietly protect startup in background.
-            let open_item = MenuItem::with_id(app, "open", "Открыть AutorunGuard", true, None::<&str>)?;
-            let scan_item = MenuItem::with_id(app, "scan", "Сканировать сейчас", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "quit", "Выход (остановить защиту)", true, None::<&str>)?;
+            let open_item =
+                MenuItem::with_id(app, "open", "Открыть AutorunGuard", true, None::<&str>)?;
+            let scan_item =
+                MenuItem::with_id(app, "scan", "Сканировать сейчас", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(
+                app,
+                "quit",
+                "Выход (остановить защиту)",
+                true,
+                None::<&str>,
+            )?;
             let menu = Menu::with_items(app, &[&open_item, &scan_item, &quit_item])?;
 
             let mut tray_builder = TrayIconBuilder::new()
@@ -159,7 +232,7 @@ fn main() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let minimize_to_tray = {
                     let eng = window.app_handle().state::<GuardEngine>();
-                    let s = eng.state.lock().unwrap();
+                    let s = eng.lock_state();
                     s.settings.minimize_to_tray
                 };
                 if minimize_to_tray {
@@ -173,9 +246,12 @@ fn main() {
             rescan_now,
             allow_entry,
             disable_entry,
+            block_entry,
             delete_entry,
             accept_tampered,
             restore_tampered,
+            cleanup_missing_entries,
+            open_entry_location,
             update_settings,
             toggle_self_autostart,
             clear_events,

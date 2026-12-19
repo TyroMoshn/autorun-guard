@@ -2,6 +2,7 @@ use crate::models::{ScannedEntry, SourceKind, StartupEntry};
 use std::path::Path;
 
 pub const SELF_AUTORUN_NAME: &str = "AutorunGuard";
+pub const SELF_TASK_LOCATION: &str = r"\AutorunGuard";
 
 /// Disables or quarantines a startup entry in Windows so it cannot run at next boot/logon.
 /// Returns `Ok(Some(quarantine_path))` when a startup folder file was moved to quarantine.
@@ -39,6 +40,42 @@ pub fn disable_or_quarantine(
     }
 }
 
+/// Permanently deletes an entry from Windows (registry value, startup file + quarantine artifact,
+/// or Scheduled Task via `schtasks /Delete`).
+pub fn delete_permanently(entry: &StartupEntry) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        match entry.source {
+            SourceKind::RegistryHkcuRun
+            | SourceKind::RegistryHkcuRunOnce
+            | SourceKind::RegistryHklmRun
+            | SourceKind::RegistryHklmRunOnce
+            | SourceKind::RegistryWow64Run
+            | SourceKind::RegistryWow64RunOnce => {
+                delete_registry_value(&entry.source, &entry.name)?;
+            }
+            SourceKind::StartupFolderUser | SourceKind::StartupFolderAllUsers => {
+                let active_path = Path::new(&entry.location);
+                if active_path.exists() {
+                    std::fs::remove_file(active_path).map_err(|e| {
+                        format!("Не удалось удалить файл автозагрузки (нужны права админа?): {e}")
+                    })?;
+                }
+                delete_quarantined_artifact(entry)?;
+            }
+            SourceKind::ScheduledTask => {
+                delete_scheduled_task(&entry.location)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        delete_quarantined_artifact(entry)
+    }
+}
+
 /// Restores or re-enables a startup entry in Windows.
 pub fn enable_or_restore(entry: &StartupEntry) -> Result<(), String> {
     #[cfg(windows)]
@@ -49,9 +86,12 @@ pub fn enable_or_restore(entry: &StartupEntry) -> Result<(), String> {
             | SourceKind::RegistryHklmRun
             | SourceKind::RegistryHklmRunOnce
             | SourceKind::RegistryWow64Run
-            | SourceKind::RegistryWow64RunOnce => {
-                write_registry_value(&entry.source, &entry.name, &entry.command)
-            }
+            | SourceKind::RegistryWow64RunOnce => write_registry_value(
+                &entry.source,
+                &entry.name,
+                &entry.command,
+                entry.reg_value_type.as_deref(),
+            ),
             SourceKind::StartupFolderUser | SourceKind::StartupFolderAllUsers => {
                 restore_startup_file(entry)
             }
@@ -79,7 +119,7 @@ pub fn delete_quarantined_artifact(entry: &StartupEntry) -> Result<(), String> {
 }
 
 /// Checks whether AutorunGuard itself is registered in HKCU\...\Run.
-pub fn is_self_autostart_enabled() -> bool {
+pub fn is_self_hkcu_autostart_enabled() -> bool {
     #[cfg(windows)]
     {
         use winreg::enums::*;
@@ -100,8 +140,10 @@ pub fn is_self_autostart_enabled() -> bool {
     }
 }
 
-/// Adds or removes AutorunGuard from HKCU\...\Run.
-/// When enabling, returns the `ScannedEntry` so it can be pre-whitelisted immediately.
+/// Adds or removes AutorunGuard autostart.
+/// When running as Administrator and enabling, creates a HighestAvailable logon task
+/// in Task Scheduler so AutorunGuard restarts elevated without a UAC prompt.
+/// Otherwise falls back to `HKCU\...\Run`.
 pub fn set_self_autostart(enable: bool) -> Result<Option<ScannedEntry>, String> {
     #[cfg(windows)]
     {
@@ -109,16 +151,42 @@ pub fn set_self_autostart(enable: bool) -> Result<Option<ScannedEntry>, String> 
             let exe = crate::win_utils::current_exe_string()
                 .ok_or_else(|| "Не удалось определить путь к AutorunGuard.exe".to_string())?;
             let command = format!("\"{}\" --minimized", exe);
-            write_registry_value(&SourceKind::RegistryHkcuRun, SELF_AUTORUN_NAME, &command)?;
-            Ok(Some(ScannedEntry {
-                name: SELF_AUTORUN_NAME.to_string(),
-                command,
-                location: r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".to_string(),
-                source: SourceKind::RegistryHkcuRun,
-                enabled_in_system: true,
-            }))
+
+            if crate::win_utils::is_elevated() {
+                create_elevated_self_task(&command)?;
+                // Remove any legacy HKCU\Run entry to avoid double launch.
+                let _ = delete_registry_value(&SourceKind::RegistryHkcuRun, SELF_AUTORUN_NAME);
+                Ok(Some(ScannedEntry {
+                    name: SELF_AUTORUN_NAME.to_string(),
+                    command,
+                    location: SELF_TASK_LOCATION.to_string(),
+                    source: SourceKind::ScheduledTask,
+                    enabled_in_system: true,
+                    reg_value_type: None,
+                    content_hash: None,
+                }))
+            } else {
+                write_registry_value(
+                    &SourceKind::RegistryHkcuRun,
+                    SELF_AUTORUN_NAME,
+                    &command,
+                    Some("REG_SZ"),
+                )?;
+                Ok(Some(ScannedEntry {
+                    name: SELF_AUTORUN_NAME.to_string(),
+                    command,
+                    location: r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".to_string(),
+                    source: SourceKind::RegistryHkcuRun,
+                    enabled_in_system: true,
+                    reg_value_type: Some("REG_SZ".to_string()),
+                    content_hash: None,
+                }))
+            }
         } else {
-            delete_registry_value(&SourceKind::RegistryHkcuRun, SELF_AUTORUN_NAME)?;
+            let _ = delete_registry_value(&SourceKind::RegistryHkcuRun, SELF_AUTORUN_NAME);
+            if crate::win_utils::is_elevated() {
+                let _ = delete_scheduled_task(SELF_TASK_LOCATION);
+            }
             Ok(None)
         }
     }
@@ -189,8 +257,16 @@ fn delete_registry_value(source: &SourceKind, value_name: &str) -> Result<(), St
 }
 
 #[cfg(windows)]
-fn write_registry_value(source: &SourceKind, value_name: &str, command: &str) -> Result<(), String> {
-    use winreg::RegKey;
+fn write_registry_value(
+    source: &SourceKind,
+    value_name: &str,
+    command: &str,
+    reg_value_type: Option<&str>,
+) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use winreg::enums::RegType;
+    use winreg::{RegKey, RegValue};
 
     let (hive, subkey) = registry_target(source)?;
     let root = RegKey::predef(hive);
@@ -201,8 +277,25 @@ fn write_registry_value(source: &SourceKind, value_name: &str, command: &str) ->
         )
     })?;
 
-    key.set_value(value_name, &command)
-        .map_err(|e| format!("Не удалось записать значение '{}': {}", value_name, e))
+    if reg_value_type == Some("REG_EXPAND_SZ") {
+        let wide: Vec<u16> = OsStr::new(command)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut bytes = Vec::with_capacity(wide.len() * 2);
+        for unit in wide {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let raw = RegValue {
+            bytes,
+            vtype: RegType::REG_EXPAND_SZ,
+        };
+        key.set_raw_value(value_name, &raw)
+            .map_err(|e| format!("Не удалось записать REG_EXPAND_SZ '{}': {}", value_name, e))
+    } else {
+        key.set_value(value_name, &command)
+            .map_err(|e| format!("Не удалось записать значение '{}': {}", value_name, e))
+    }
 }
 
 #[cfg(windows)]
@@ -218,8 +311,11 @@ fn quarantine_startup_file(entry: &StartupEntry, quarantine_dir: &Path) -> Resul
     }
 
     let _ = std::fs::create_dir_all(quarantine_dir);
-    let safe_name = entry.name.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
-    let dest = quarantine_dir.join(format!("{}_{}", entry.id, safe_name));
+    let safe_name = entry
+        .name
+        .replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+    // Append `.quarantined` so accidentally double-clicking in Explorer won't execute it.
+    let dest = quarantine_dir.join(format!("{}_{}.quarantined", entry.id, safe_name));
 
     if std::fs::rename(src, &dest).is_err() {
         std::fs::copy(src, &dest)
@@ -256,13 +352,31 @@ fn restore_startup_file(entry: &StartupEntry) -> Result<(), String> {
 }
 
 #[cfg(windows)]
+fn validate_task_name(task_full_name: &str) -> Result<(), String> {
+    let trimmed = task_full_name.trim();
+    if trimmed.is_empty()
+        || !trimmed.starts_with('\\')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('-')
+        || trimmed.contains('\0')
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+    {
+        return Err(format!("Некорректное имя задачи планировщика: '{}'", task_full_name));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn set_scheduled_task_enabled(task_full_name: &str, enable: bool) -> Result<(), String> {
-    use crate::win_utils::CREATE_NO_WINDOW;
+    use crate::win_utils::{system32_exe, CREATE_NO_WINDOW};
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
+    validate_task_name(task_full_name)?;
+
     let flag = if enable { "/ENABLE" } else { "/DISABLE" };
-    let output = Command::new("schtasks.exe")
+    let output = Command::new(system32_exe("schtasks.exe"))
         .args(["/Change", "/TN", task_full_name, flag])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -275,6 +389,72 @@ fn set_scheduled_task_enabled(task_full_name: &str, enable: bool) -> Result<(), 
         return Err(format!(
             "Ошибка schtasks для '{}' (могут требоваться права администратора): {}",
             task_full_name, detail
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn delete_scheduled_task(task_full_name: &str) -> Result<(), String> {
+    use crate::win_utils::{system32_exe, CREATE_NO_WINDOW};
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    validate_task_name(task_full_name)?;
+
+    let output = Command::new(system32_exe("schtasks.exe"))
+        .args(["/Delete", "/TN", task_full_name, "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Не удалось запустить schtasks.exe: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        // If task is already gone, treat deletion as idempotent success.
+        let lower = detail.to_lowercase();
+        if lower.contains("cannot find") || lower.contains("не удается найти") || lower.contains("не удаётся найти") {
+            return Ok(());
+        }
+        return Err(format!(
+            "Не удалось удалить задачу '{}' (могут требоваться права администратора): {}",
+            task_full_name, detail
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn create_elevated_self_task(command: &str) -> Result<(), String> {
+    use crate::win_utils::{system32_exe, CREATE_NO_WINDOW};
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    let output = Command::new(system32_exe("schtasks.exe"))
+        .args([
+            "/Create",
+            "/TN",
+            SELF_TASK_LOCATION,
+            "/TR",
+            command,
+            "/SC",
+            "ONLOGON",
+            "/RL",
+            "HIGHEST",
+            "/F",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Не удалось запустить schtasks.exe: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(format!(
+            "Не удалось создать задачу автозапуска AutorunGuard: {}",
+            detail
         ));
     }
     Ok(())

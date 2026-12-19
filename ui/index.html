@@ -19,7 +19,7 @@
         </div>
         <div>
           <h1>AutorunGuard</h1>
-          <p class="subtitle">Whitelist-охранник автозапуска Windows 10</p>
+          <p class="subtitle">Whitelist-охранник автозапуска Windows 10/11</p>
         </div>
       </div>
 
@@ -86,6 +86,9 @@
       </div>
 
       <div class="filters" id="entryFilters">
+        <button id="btnCleanupMissing" class="btn btn-ghost btn-sm hidden" title="Удалить из Whitelist записи, которых больше нет в системе">
+          Очистить отсутствующие (<span id="missingCount">0</span>)
+        </button>
         <input
           type="search"
           id="searchInput"
@@ -122,6 +125,7 @@
       <section id="viewSettings" class="panel hidden">
         <div class="panel-header">
           <h2>Настройки AutorunGuard</h2>
+          <span class="muted">Изменения сохраняются автоматически</span>
         </div>
 
         <div class="settings-grid">
@@ -168,7 +172,7 @@
             <div>
               <div class="setting-title">Запускать AutorunGuard вместе с Windows</div>
               <div class="setting-desc">
-                Добавляет AutorunGuard в HKCU\Run с флагом <code>--minimized</code> и автоматически вносит в Whitelist.
+                При правах администратора создаёт задачу планировщика с флагом <code>--minimized</code> (запуск сразу с админ-правами без UAC); без прав админа добавляет запись в <code>HKCU\Run</code>.
               </div>
             </div>
             <label class="switch">
@@ -196,11 +200,23 @@
           <div class="settings-buttons">
             <button id="btnOpenDataDir" class="btn btn-ghost">Открыть папку</button>
             <button id="btnExportJson" class="btn btn-ghost">Экспорт Whitelist (JSON)</button>
-            <button id="btnSaveSettings" class="btn btn-primary">Сохранить настройки</button>
           </div>
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- Confirmation Modal for Permanent Delete -->
+  <div id="confirmModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+    <div class="modal-dialog">
+      <h3 id="confirmTitle">Удалить запись навсегда?</h3>
+      <p id="confirmBody" class="modal-body"></p>
+      <div id="confirmWarning" class="modal-warning hidden"></div>
+      <div class="modal-actions">
+        <button id="btnConfirmCancel" class="btn btn-ghost">Отмена</button>
+        <button id="btnConfirmOk" class="btn btn-danger">Удалить навсегда</button>
+      </div>
+    </div>
   </div>
 
   <!-- Toast Stack -->

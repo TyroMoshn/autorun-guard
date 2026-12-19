@@ -53,6 +53,20 @@ impl SourceKind {
             SourceKind::ScheduledTask => "task",
         }
     }
+
+    /// Only registry entries store their full executable value in whitelist.json
+    /// and can be faithfully rolled back to `original_command` after tampering.
+    pub fn supports_command_restore(&self) -> bool {
+        matches!(
+            self,
+            SourceKind::RegistryHkcuRun
+                | SourceKind::RegistryHkcuRunOnce
+                | SourceKind::RegistryHklmRun
+                | SourceKind::RegistryHklmRunOnce
+                | SourceKind::RegistryWow64Run
+                | SourceKind::RegistryWow64RunOnce
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,7 +79,7 @@ pub enum EntryStatus {
     Blocked,
     /// Detected while auto-block is off or when quarantine failed (e.g. needs admin).
     Pending,
-    /// Whitelisted entry whose target command was modified externally.
+    /// Whitelisted entry whose target command or file hash was modified externally.
     Tampered,
 }
 
@@ -84,6 +98,16 @@ pub struct StartupEntry {
     pub present_in_system: bool,
     pub quarantine_path: Option<String>,
     pub critical_hint: Option<String>,
+    #[serde(default)]
+    pub critical_badge: Option<String>,
+    #[serde(default)]
+    pub reg_value_type: Option<String>,
+    #[serde(default)]
+    pub content_hash: Option<String>,
+    #[serde(default)]
+    pub original_content_hash: Option<String>,
+    #[serde(default)]
+    pub can_restore_original: bool,
     pub first_seen: String,
     pub last_seen: String,
 }
@@ -94,8 +118,13 @@ pub struct ScannedEntry {
     pub command: String,
     pub location: String,
     pub source: SourceKind,
-    /// For scheduled tasks, indicates whether the task is currently enabled in Task Scheduler.
+    /// Indicates whether the entry is currently enabled in Windows
+    /// (accounts for Scheduled Task state and Explorer\StartupApproved).
     pub enabled_in_system: bool,
+    /// Original registry value type ("REG_SZ" / "REG_EXPAND_SZ") when applicable.
+    pub reg_value_type: Option<String>,
+    /// SHA-256 hex digest of the file contents for Startup Folder items.
+    pub content_hash: Option<String>,
 }
 
 impl ScannedEntry {
@@ -106,31 +135,52 @@ impl ScannedEntry {
 
 pub fn compute_entry_id(source: &SourceKind, location: &str, name: &str) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(format!("{:?}|{}|{}", source, location.to_lowercase(), name.to_lowercase()));
+    hasher.update(format!(
+        "{:?}|{}|{}",
+        source,
+        location.to_lowercase(),
+        name.to_lowercase()
+    ));
     let digest = hasher.finalize();
     digest.iter().take(12).map(|b| format!("{:02x}", b)).collect()
 }
 
-/// Non-blocking informational hint for well-known Windows system components.
-/// Power users can still disable them without forced restrictions.
-pub fn detect_critical_hint(name: &str, command: &str) -> Option<String> {
+/// Non-blocking informational hint (short badge label + full tooltip) for well-known components.
+pub fn detect_critical_hint(name: &str, command: &str) -> Option<(String, String)> {
     let n = name.to_lowercase();
     let c = command.to_lowercase();
 
     if n.contains("securityhealth") || c.contains("securityhealthsystray.exe") {
-        return Some("Системный компонент: иконка и уведомления Безопасности Windows".to_string());
+        return Some((
+            "Системный компонент".to_string(),
+            "Иконка и уведомления Безопасности Windows".to_string(),
+        ));
     }
     if n.contains("ctfmon") || c.contains("ctfmon.exe") {
-        return Some("Системный компонент: языковая панель и переключение раскладок".to_string());
+        return Some((
+            "Системный компонент".to_string(),
+            "Языковая панель и переключение раскладок".to_string(),
+        ));
     }
     if c.contains("windefend") || c.contains("msmpeng") {
-        return Some("Системный компонент: Защитник Windows".to_string());
+        return Some((
+            "Системный компонент".to_string(),
+            "Защитник Windows".to_string(),
+        ));
     }
-    if c.contains("\\windows\\system32\\") && (n.contains("audio") || c.contains("rtkaud") || c.contains("realtek")) {
-        return Some("Драйвер звука: отключение может убрать панель управления аудио".to_string());
+    if c.contains("\\windows\\system32\\")
+        && (n.contains("audio") || c.contains("rtkaud") || c.contains("realtek"))
+    {
+        return Some((
+            "Драйвер звука".to_string(),
+            "Отключение может убрать панель управления аудио".to_string(),
+        ));
     }
     if n.contains("autorunguard") || c.contains("autorun-guard") || c.contains("autorunguard") {
-        return Some("Собственная запись AutorunGuard".to_string());
+        return Some((
+            "AutorunGuard".to_string(),
+            "Собственная запись AutorunGuard".to_string(),
+        ));
     }
     None
 }
@@ -202,6 +252,7 @@ pub struct UiStats {
     pub blocked: usize,
     pub pending: usize,
     pub tampered: usize,
+    pub missing_allowed: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]

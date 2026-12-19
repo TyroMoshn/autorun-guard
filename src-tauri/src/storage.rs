@@ -1,4 +1,6 @@
-use crate::models::AppStateData;
+use crate::models::{AppStateData, GuardEvent};
+use crate::win_utils;
+use chrono::Utc;
 use directories::ProjectDirs;
 use std::fs;
 use std::path::PathBuf;
@@ -31,10 +33,55 @@ impl StoragePaths {
         }
     }
 
+    /// Loads `whitelist.json`. If the file exists but cannot be parsed, preserves a timestamped
+    /// backup instead of silently overwriting it on the next scan.
     pub fn load(&self) -> AppStateData {
-        match fs::read_to_string(&self.state_file) {
-            Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
-            Err(_) => AppStateData::default(),
+        if !self.state_file.exists() {
+            return AppStateData::default();
+        }
+
+        let content = match fs::read_to_string(&self.state_file) {
+            Ok(c) => c,
+            Err(err) => {
+                let mut fresh = AppStateData::default();
+                fresh.push_event(GuardEvent::new(
+                    "error",
+                    "Ошибка чтения whitelist.json",
+                    "Хранилище",
+                    format!("Не удалось прочитать файл базы: {err}"),
+                ));
+                return fresh;
+            }
+        };
+
+        match serde_json::from_str::<AppStateData>(&content) {
+            Ok(mut state) => {
+                // Backfill computed fields for entries migrated from v0.1.0 whitelist.json
+                for entry in &mut state.entries {
+                    entry.can_restore_original = entry.source.supports_command_restore();
+                    if entry.critical_badge.is_none() && entry.critical_hint.is_some() {
+                        entry.critical_badge = Some("Системный компонент".to_string());
+                    }
+                }
+                state
+            }
+            Err(err) => {
+                let ts = Utc::now().timestamp();
+                let backup_name = format!("whitelist.json.corrupted.{ts}");
+                let backup_path = self.data_dir.join(&backup_name);
+                let _ = fs::copy(&self.state_file, &backup_path);
+
+                let mut fresh = AppStateData::default();
+                fresh.push_event(GuardEvent::new(
+                    "error",
+                    "Повреждён whitelist.json — создан бэкап",
+                    "Хранилище",
+                    format!(
+                        "Файл базы не удалось разобрать ({err}). Резервная копия сохранена как {backup_name}."
+                    ),
+                ));
+                fresh
+            }
         }
     }
 
@@ -47,12 +94,6 @@ impl StoragePaths {
         fs::write(&tmp_path, serialized)
             .map_err(|e| format!("Ошибка записи временного файла: {e}"))?;
 
-        // Atomic-ish replace on Windows: remove destination if rename fails due to existing file.
-        if fs::rename(&tmp_path, &self.state_file).is_err() {
-            let _ = fs::remove_file(&self.state_file);
-            fs::rename(&tmp_path, &self.state_file)
-                .map_err(|e| format!("Ошибка сохранения whitelist.json: {e}"))?;
-        }
-        Ok(())
+        win_utils::atomic_replace_file(&tmp_path, &self.state_file)
     }
 }
