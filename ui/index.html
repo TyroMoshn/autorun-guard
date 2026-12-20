@@ -124,6 +124,7 @@
           <div class="bulk-bar-actions">
             <button id="btnBulkAllow" class="btn btn-success btn-sm" data-i18n="bulk.allow">Allow</button>
             <button id="btnBulkDisable" class="btn btn-amber btn-sm" data-i18n="bulk.disable">Disable</button>
+            <button id="btnBulkBlock" class="btn btn-amber btn-sm" data-i18n="bulk.block">Block</button>
             <button id="btnBulkDelete" class="btn btn-danger btn-sm" data-i18n="bulk.delete">Delete</button>
           </div>
         </div>
@@ -132,13 +133,13 @@
           <div id="entriesContainer" class="entries-list"></div>
 
           <!-- Collapsible Right-Side Inspector Drawer -->
-          <aside id="entryInspector" class="inspector hidden" aria-label="Entry details">
+          <aside id="entryInspector" class="inspector hidden" data-i18n-aria-label="inspector.title" aria-label="Entry details">
             <div class="inspector-header">
               <div class="inspector-title-group">
                 <h3 id="inspectorName"></h3>
                 <div id="inspectorBadges" class="inspector-badges"></div>
               </div>
-              <button id="btnCloseInspector" class="btn btn-ghost btn-sm" data-i18n-title="inspector.close" title="Close" aria-label="Close">✕</button>
+              <button id="btnCloseInspector" class="btn btn-ghost btn-sm" data-i18n-title="inspector.close" data-i18n-aria-label="inspector.close" title="Close" aria-label="Close">✕</button>
             </div>
             <div id="inspectorBody" class="inspector-body"></div>
             <div id="inspectorFooter" class="inspector-footer"></div>

@@ -38,6 +38,9 @@ struct PendingEnforce {
     reason: EnforceReason,
 }
 
+type TamperSignature = (String, Option<String>);
+type FailedTamperMap = HashMap<String, TamperSignature>;
+
 #[derive(Clone)]
 pub struct GuardEngine {
     pub state: Arc<Mutex<AppStateData>>,
@@ -45,6 +48,9 @@ pub struct GuardEngine {
     pub op_lock: Arc<Mutex<()>>,
     /// Wakes the background loop immediately when settings (interval / enabled) change.
     pub settings_notify: Arc<Notify>,
+    /// Suppresses repeated background retries of tampered entries whose enforcement failed
+    /// for the same `(command, content_hash)` snapshot.
+    failed_tamper_keys: Arc<Mutex<FailedTamperMap>>,
     pub paths: StoragePaths,
 }
 
@@ -56,6 +62,7 @@ impl GuardEngine {
             state: Arc::new(Mutex::new(loaded)),
             op_lock: Arc::new(Mutex::new(())),
             settings_notify: Arc::new(Notify::new()),
+            failed_tamper_keys: Arc::new(Mutex::new(HashMap::new())),
             paths,
         }
     }
@@ -68,72 +75,86 @@ impl GuardEngine {
         self.op_lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn lock_failed_tampers(&self) -> MutexGuard<'_, FailedTamperMap> {
+        self.failed_tamper_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn clear_failed_tamper(&self, id: &str) {
+        self.lock_failed_tampers().remove(id);
+    }
+
+    fn clear_all_failed_tampers(&self) {
+        self.lock_failed_tampers().clear();
+    }
+
     pub fn active_locale(&self) -> String {
         let state = self.lock_state();
         i18n::resolve_locale(state.settings.language.as_deref())
     }
 
     pub fn snapshot(&self) -> UiSnapshot {
-        let state = self.lock_state();
-        let mut allowed = 0;
-        let mut disabled = 0;
-        let mut blocked = 0;
-        let mut pending = 0;
-        let mut tampered = 0;
-        let mut missing_allowed = 0;
-
-        for e in &state.entries {
-            match e.status {
-                EntryStatus::Allowed => {
-                    allowed += 1;
-                    if !e.present_in_system {
-                        missing_allowed += 1;
-                    }
-                }
-                EntryStatus::Disabled => disabled += 1,
-                EntryStatus::Blocked => blocked += 1,
-                EntryStatus::Pending => pending += 1,
-                EntryStatus::Tampered => tampered += 1,
-            }
-        }
-
-        let self_task_active = state.entries.iter().any(|e| {
-            e.source == SourceKind::ScheduledTask
-                && e.location.eq_ignore_ascii_case(enforcer::SELF_TASK_LOCATION)
-                && e.present_in_system
-        });
-
-        let settings = state.settings.clone();
-        let active_locale = i18n::resolve_locale(settings.language.as_deref());
-
-        let entries = state
-            .entries
-            .iter()
-            .cloned()
-            .map(|mut e| {
-                if e.critical_key.is_none() {
-                    e.critical_key = detect_critical_key(&e.name, &e.command);
-                }
-                e.critical_badge = None;
-                e.critical_hint = None;
-                e.source_label = e.source.label().to_string();
-                e.source_category = e.source.category().to_string();
-                e.requires_admin = e.source.requires_admin();
-                e.can_restore_original = e.source.supports_command_restore();
-                e
-            })
-            .collect();
-
-        UiSnapshot {
-            is_admin: win_utils::is_elevated(),
-            self_autostart: enforcer::is_self_hkcu_autostart_enabled() || self_task_active,
-            initialized: state.initialized,
-            data_dir: self.paths.data_dir.to_string_lossy().to_string(),
-            active_locale,
+        let (
+            initialized,
             settings,
+            active_locale,
             entries,
-            events: state.events.clone(),
-            stats: UiStats {
+            events,
+            stats,
+            self_task_active_in_state,
+        ) = {
+            let state = self.lock_state();
+            let mut allowed = 0;
+            let mut disabled = 0;
+            let mut blocked = 0;
+            let mut pending = 0;
+            let mut tampered = 0;
+            let mut missing_allowed = 0;
+
+            for e in &state.entries {
+                match e.status {
+                    EntryStatus::Allowed => {
+                        allowed += 1;
+                        if !e.present_in_system {
+                            missing_allowed += 1;
+                        }
+                    }
+                    EntryStatus::Disabled => disabled += 1,
+                    EntryStatus::Blocked => blocked += 1,
+                    EntryStatus::Pending => pending += 1,
+                    EntryStatus::Tampered => tampered += 1,
+                }
+            }
+
+            let self_task_active_in_state = state.entries.iter().any(|e| {
+                e.source == SourceKind::ScheduledTask
+                    && e.location.eq_ignore_ascii_case(enforcer::SELF_TASK_LOCATION)
+                    && e.present_in_system
+            });
+
+            let settings = state.settings.clone();
+            let active_locale = i18n::resolve_locale(settings.language.as_deref());
+
+            let entries = state
+                .entries
+                .iter()
+                .cloned()
+                .map(|mut e| {
+                    if e.critical_key.is_none() {
+                        e.critical_key = detect_critical_key(&e.name, &e.command);
+                    }
+                    e.critical_badge = None;
+                    e.critical_hint = None;
+                    e.source_label = e.source.label().to_string();
+                    e.source_category = e.source.category().to_string();
+                    e.requires_admin = e.source.requires_admin();
+                    e.can_restore_original = e.source.supports_command_restore();
+                    e
+                })
+                .collect();
+
+            let stats = UiStats {
                 total: state.entries.len(),
                 allowed,
                 disabled,
@@ -141,14 +162,54 @@ impl GuardEngine {
                 pending,
                 tampered,
                 missing_allowed,
-            },
+            };
+
+            (
+                state.initialized,
+                settings,
+                active_locale,
+                entries,
+                state.events.clone(),
+                stats,
+                self_task_active_in_state,
+            )
+        };
+
+        let hkcu_autostart = enforcer::is_self_hkcu_autostart_enabled();
+        let self_task_active = if hkcu_autostart {
+            false
+        } else if settings.scan_scheduled_tasks && initialized {
+            self_task_active_in_state
+        } else {
+            crate::tasks_com::is_task_enabled(enforcer::SELF_TASK_LOCATION)
+        };
+
+        UiSnapshot {
+            is_admin: win_utils::is_elevated(),
+            self_autostart: hkcu_autostart || self_task_active,
+            initialized,
+            data_dir: self.paths.data_dir.to_string_lossy().to_string(),
+            active_locale,
+            settings,
+            entries,
+            events,
+            stats,
         }
     }
 
     /// Runs a scan and reconciles the live Windows startup state against the whitelist.
     /// Holds `op_lock` across the cycle to prevent races, while never holding `state` mutex
-    /// during external I/O or COM calls.
+    /// during external I/O or COM calls. Manual calls retry previously failed tampered entries.
     pub fn scan_and_enforce(&self, include_tasks: bool, app_handle: Option<&AppHandle>) {
+        self.scan_and_enforce_inner(include_tasks, app_handle, true);
+    }
+
+    fn scan_and_enforce_inner(
+        &self,
+        include_tasks: bool,
+        app_handle: Option<&AppHandle>,
+        force_retry: bool,
+    ) {
         let _op_guard = self.lock_op();
 
         // Phase 1: Read scan configuration without holding state lock during scanning.
@@ -167,7 +228,7 @@ impl GuardEngine {
         let mut changed = false;
 
         // Phase 3: Reconcile scanned items against in-memory state and queue enforcer work.
-        let active_locale = {
+        let mut active_locale = {
             let mut state = self.lock_state();
             let locale = i18n::resolve_locale(state.settings.language.as_deref());
 
@@ -202,7 +263,18 @@ impl GuardEngine {
                     ),
                     Some(params_map([("count", active_count.to_string())])),
                 ));
-                let _ = self.paths.save(&state);
+                if let Err(save_err) = self.paths.save(&state) {
+                    let err_str = save_err.to_string();
+                    state.push_event(GuardEvent::structured(
+                        "error",
+                        "storage_save_error",
+                        "Failed to save whitelist.json",
+                        "Storage",
+                        Some("storage"),
+                        format!("Could not persist state: {err_str}"),
+                        Some(params_map([("error", err_str)])),
+                    ));
+                }
                 changed = true;
             } else {
                 let guard_enabled = state.settings.guard_enabled;
@@ -225,6 +297,28 @@ impl GuardEngine {
             locale
         };
 
+        // Suppress background re-enforcement retries for tampered entries that already failed
+        // with the exact same command and content hash (manual scans and new tampering retry).
+        if force_retry {
+            self.clear_all_failed_tampers();
+        } else {
+            let mut failed = self.lock_failed_tampers();
+            to_enforce.retain(|job| match job.reason {
+                EnforceReason::Tampered { .. } => {
+                    let current_key = (job.entry.command.clone(), job.entry.content_hash.clone());
+                    match failed.get(&job.entry.id) {
+                        Some(prev) if prev == &current_key => false,
+                        Some(_) => {
+                            failed.remove(&job.entry.id);
+                            true
+                        }
+                        None => true,
+                    }
+                }
+                _ => true,
+            });
+        }
+
         // Phase 4: Execute enforcer calls WITHOUT holding the state mutex.
         let mut enforce_results = Vec::with_capacity(to_enforce.len());
         for job in to_enforce {
@@ -233,12 +327,15 @@ impl GuardEngine {
         }
 
         // Phase 5: Apply enforcer results under state lock and persist once.
+        let mut tamper_succeeded: Vec<String> = Vec::new();
+        let mut tamper_failed: Vec<(String, (String, Option<String>))> = Vec::new();
         if !enforce_results.is_empty() || changed {
             let mut state = self.lock_state();
-            let locale = i18n::resolve_locale(state.settings.language.as_deref());
+            active_locale = i18n::resolve_locale(state.settings.language.as_deref());
             for (job, res) in enforce_results {
                 let id = job.entry.id.clone();
                 let name = job.entry.name.clone();
+                let entry_key = (job.entry.command.clone(), job.entry.content_hash.clone());
                 let entry_opt = state.entries.iter_mut().find(|e| e.id == id);
 
                 match (job.reason, res) {
@@ -250,6 +347,7 @@ impl GuardEngine {
                         },
                         Ok(qpath),
                     ) => {
+                        tamper_succeeded.push(id.clone());
                         if let Some(entry) = entry_opt {
                             entry.present_in_system = false;
                             if qpath.is_some() {
@@ -278,7 +376,7 @@ impl GuardEngine {
                             ));
                         }
                         alerts.push(build_alert(
-                            &locale,
+                            &active_locale,
                             "alert.tamper_blocked",
                             "block",
                             id,
@@ -286,6 +384,7 @@ impl GuardEngine {
                         ));
                     }
                     (EnforceReason::Tampered { .. }, Err(err)) => {
+                        tamper_failed.push((id.clone(), entry_key));
                         let err_msg = err.to_string();
                         state.push_event(GuardEvent::structured(
                             "error",
@@ -297,7 +396,7 @@ impl GuardEngine {
                             Some(params_map([("error", err_msg)])),
                         ));
                         alerts.push(build_alert(
-                            &locale,
+                            &active_locale,
                             "alert.tamper_block_failed",
                             "block",
                             id,
@@ -327,9 +426,10 @@ impl GuardEngine {
                             format!("Location: {location}"),
                             Some(params_map([("location", location)])),
                         ));
-                        let localized_source = i18n::t(&locale, &format!("source.{source_key}"));
+                        let localized_source =
+                            i18n::t(&active_locale, &format!("source.{source_key}"));
                         alerts.push(build_alert(
-                            &locale,
+                            &active_locale,
                             "alert.repeat_blocked",
                             "block",
                             id,
@@ -352,7 +452,7 @@ impl GuardEngine {
                             Some(params_map([("error", err_msg)])),
                         ));
                         alerts.push(build_alert(
-                            &locale,
+                            &active_locale,
                             "alert.new_block_failed",
                             "warn",
                             id,
@@ -385,9 +485,10 @@ impl GuardEngine {
                                 ("command", command),
                             ])),
                         ));
-                        let localized_source = i18n::t(&locale, &format!("source.{source_key}"));
+                        let localized_source =
+                            i18n::t(&active_locale, &format!("source.{source_key}"));
                         alerts.push(build_alert(
-                            &locale,
+                            &active_locale,
                             "alert.new_blocked",
                             "block",
                             id,
@@ -406,7 +507,7 @@ impl GuardEngine {
                             Some(params_map([("error", err_msg)])),
                         ));
                         alerts.push(build_alert(
-                            &locale,
+                            &active_locale,
                             "alert.new_block_failed",
                             "warn",
                             id,
@@ -418,7 +519,27 @@ impl GuardEngine {
             }
 
             if changed {
-                let _ = self.paths.save(&state);
+                if let Err(save_err) = self.paths.save(&state) {
+                    let err_str = save_err.to_string();
+                    state.push_event(GuardEvent::structured(
+                        "error",
+                        "storage_save_error",
+                        "Failed to save whitelist.json",
+                        "Storage",
+                        Some("storage"),
+                        format!("Could not persist state: {err_str}"),
+                        Some(params_map([("error", err_str)])),
+                    ));
+                }
+            }
+        }
+        if !tamper_succeeded.is_empty() || !tamper_failed.is_empty() {
+            let mut failed = self.lock_failed_tampers();
+            for id in tamper_succeeded {
+                failed.remove(&id);
+            }
+            for (id, key) in tamper_failed {
+                failed.insert(id, key);
             }
         }
 
@@ -503,6 +624,7 @@ impl GuardEngine {
             }
             self.paths.save(&state)?;
         }
+        self.clear_failed_tamper(id);
 
         Ok(self.snapshot())
     }
@@ -543,6 +665,7 @@ impl GuardEngine {
             }
             self.paths.save(&state)?;
         }
+        self.clear_failed_tamper(id);
 
         Ok(self.snapshot())
     }
@@ -583,6 +706,7 @@ impl GuardEngine {
             }
             self.paths.save(&state)?;
         }
+        self.clear_failed_tamper(id);
 
         Ok(self.snapshot())
     }
@@ -617,6 +741,7 @@ impl GuardEngine {
             ));
             self.paths.save(&state)?;
         }
+        self.clear_failed_tamper(id);
 
         Ok(self.snapshot())
     }
@@ -666,6 +791,8 @@ impl GuardEngine {
                                 entry.quarantine_path = None;
                                 entry.last_seen = Utc::now().to_rfc3339();
                             }
+                            drop(state);
+                            self.clear_failed_tamper(&id);
                             applied_count += 1;
                         }
                         Err(e) => {
@@ -691,6 +818,8 @@ impl GuardEngine {
                                     entry.quarantine_path = qpath;
                                 }
                             }
+                            drop(state);
+                            self.clear_failed_tamper(&id);
                             applied_count += 1;
                         }
                         Err(e) => {
@@ -704,6 +833,8 @@ impl GuardEngine {
                         Ok(()) => {
                             let mut state = self.lock_state();
                             state.entries.retain(|e| e.id != id);
+                            drop(state);
+                            self.clear_failed_tamper(&id);
                             applied_count += 1;
                         }
                         Err(e) => {
@@ -720,7 +851,8 @@ impl GuardEngine {
             let mut state = self.lock_state();
             let kind = match action {
                 "allow" => "bulk_allowed",
-                "disable" | "block" => "bulk_disabled",
+                "disable" => "bulk_disabled",
+                "block" => "bulk_blocked",
                 _ => "bulk_deleted",
             };
             let level = match action {
@@ -794,6 +926,7 @@ impl GuardEngine {
             }
             self.paths.save(&state)?;
         }
+        self.clear_failed_tamper(id);
 
         Ok(self.snapshot())
     }
@@ -845,6 +978,7 @@ impl GuardEngine {
             }
             self.paths.save(&state)?;
         }
+        self.clear_failed_tamper(id);
 
         Ok(self.snapshot())
     }
@@ -897,13 +1031,21 @@ impl GuardEngine {
                 settings.theme = Some("system".to_string());
             }
         }
-        {
+        let should_notify = {
             let mut state = self.lock_state();
+            let prev = &state.settings;
+            let scan_changed = prev.guard_enabled != settings.guard_enabled
+                || prev.auto_block_new != settings.auto_block_new
+                || prev.poll_interval_secs != settings.poll_interval_secs
+                || prev.scan_scheduled_tasks != settings.scan_scheduled_tasks;
             state.settings = settings;
             self.paths.save(&state)?;
+            scan_changed
+        };
+        if should_notify {
+            // Wake the background loop immediately so new scan/guard settings take effect now.
+            self.settings_notify.notify_one();
         }
-        // Wake the background loop immediately so new poll_interval_secs / guard_enabled take effect now.
-        self.settings_notify.notify_one();
         Ok(self.snapshot())
     }
 
@@ -1115,7 +1257,7 @@ impl GuardEngine {
                 let eng = engine.clone();
                 let handle = app_handle.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    eng.scan_and_enforce(true, Some(&handle));
+                    eng.scan_and_enforce_inner(true, Some(&handle), false);
                 })
                 .await;
             }
@@ -1159,7 +1301,11 @@ impl GuardEngine {
                 let engine_for_blocking = engine.clone();
                 let handle_for_blocking = app_handle.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    engine_for_blocking.scan_and_enforce(include_tasks, Some(&handle_for_blocking));
+                    engine_for_blocking.scan_and_enforce_inner(
+                        include_tasks,
+                        Some(&handle_for_blocking),
+                        false,
+                    );
                 })
                 .await;
             }
@@ -1184,8 +1330,10 @@ fn build_alert(
 
 fn short_hash(h: Option<&str>) -> &str {
     match h {
-        Some(s) if s.len() >= 10 => &s[..10],
-        Some(s) => s,
+        Some(s) => match s.char_indices().nth(10) {
+            Some((idx, _)) => &s[..idx],
+            None => s,
+        },
         None => "—",
     }
 }
@@ -1415,7 +1563,7 @@ fn reconcile_entries(
                         }
                     }
                 }
-                EntryStatus::Pending | EntryStatus::Tampered => {
+                EntryStatus::Pending => {
                     if state.entries[idx].command != item.command {
                         state.entries[idx].command = item.command.clone();
                         changed = true;
@@ -1429,6 +1577,116 @@ fn reconcile_entries(
                     if !state.entries[idx].present_in_system {
                         state.entries[idx].present_in_system = true;
                         changed = true;
+                    }
+                }
+                EntryStatus::Tampered => {
+                    let command_changed = old_command != item.command;
+                    let hash_changed = old_hash.is_some()
+                        && item.content_hash.is_some()
+                        && old_hash != item.content_hash;
+
+                    if command_changed {
+                        state.entries[idx].command = item.command.clone();
+                        changed = true;
+                    }
+                    if item.content_hash.is_some()
+                        && state.entries[idx].content_hash != item.content_hash
+                    {
+                        state.entries[idx].content_hash = item.content_hash.clone();
+                        changed = true;
+                    }
+                    if item.reg_value_type.is_some()
+                        && state.entries[idx].reg_value_type != item.reg_value_type
+                    {
+                        state.entries[idx].reg_value_type = item.reg_value_type.clone();
+                        changed = true;
+                    }
+                    if !state.entries[idx].present_in_system {
+                        state.entries[idx].present_in_system = true;
+                        changed = true;
+                    }
+
+                    let can_enforce_now =
+                        !state.entries[idx].source.requires_admin() || win_utils::is_elevated();
+
+                    if guard_enabled && auto_block && (command_changed || hash_changed || can_enforce_now) {
+                        let is_cmd = command_changed || state.entries[idx].original_command.is_some();
+                        let (old_val, new_val) = if is_cmd {
+                            (
+                                state.entries[idx]
+                                    .original_command
+                                    .clone()
+                                    .unwrap_or_else(|| old_command.clone()),
+                                item.command.clone(),
+                            )
+                        } else {
+                            (
+                                short_hash(
+                                    state.entries[idx]
+                                        .original_content_hash
+                                        .as_deref()
+                                        .or(old_hash.as_deref()),
+                                )
+                                .to_string(),
+                                short_hash(item.content_hash.as_deref()).to_string(),
+                            )
+                        };
+                        to_enforce.push(PendingEnforce {
+                            entry: state.entries[idx].clone(),
+                            reason: EnforceReason::Tampered {
+                                old: old_val,
+                                new: new_val,
+                                is_command: is_cmd,
+                            },
+                        });
+                    } else if command_changed || hash_changed {
+                        let (old_val, new_val) = if command_changed {
+                            (old_command.clone(), item.command.clone())
+                        } else {
+                            (
+                                short_hash(old_hash.as_deref()).to_string(),
+                                short_hash(item.content_hash.as_deref()).to_string(),
+                            )
+                        };
+                        if command_changed {
+                            state.push_event(GuardEvent::structured(
+                                "warn",
+                                "entry_tampered_command",
+                                "Whitelisted entry modified",
+                                &item.name,
+                                None,
+                                format!("Was: {old_val} -> Now: {new_val}"),
+                                Some(params_map([("old", old_val), ("new", new_val)])),
+                            ));
+                            if guard_enabled {
+                                alerts.push(build_alert(
+                                    active_locale,
+                                    "alert.entry_tampered_command",
+                                    "block",
+                                    id,
+                                    &[("name", &item.name)],
+                                ));
+                            }
+                        } else {
+                            state.push_event(GuardEvent::structured(
+                                "warn",
+                                "entry_tampered_file",
+                                "Whitelisted file modified",
+                                &item.name,
+                                None,
+                                format!("File contents changed (SHA-256: {old_val} -> {new_val})"),
+                                Some(params_map([("old", old_val), ("new", new_val)])),
+                            ));
+                            if guard_enabled {
+                                alerts.push(build_alert(
+                                    active_locale,
+                                    "alert.entry_tampered_file",
+                                    "block",
+                                    id,
+                                    &[("name", &item.name)],
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -1672,6 +1930,7 @@ mod tests {
             state: Arc::new(Mutex::new(AppStateData::default())),
             op_lock: Arc::new(Mutex::new(())),
             settings_notify: Arc::new(Notify::new()),
+            failed_tamper_keys: Arc::new(Mutex::new(HashMap::new())),
             paths,
         }
     }
@@ -1759,5 +2018,105 @@ mod tests {
         assert_eq!(snap.settings.theme.as_deref(), Some("system"));
 
         let _ = std::fs::remove_dir_all(&engine.paths.data_dir);
+    }
+
+    #[test]
+    fn tampered_entry_still_present_is_reenforced_and_logs_repeated_changes() {
+        let initial_ts = "2026-12-19T12:00:00+00:00";
+        let scan_ts = "2026-12-19T12:10:00+00:00";
+
+        let app_v2 = make_scanned(
+            SourceKind::RegistryHkcuRun,
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "MyApp",
+            r"C:\Evil\payload2.exe",
+        );
+
+        let mut existing = build_entry(
+            app_v2.compute_id(),
+            &make_scanned(
+                SourceKind::RegistryHkcuRun,
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "MyApp",
+                r"C:\Evil\payload1.exe",
+            ),
+            EntryStatus::Tampered,
+            true,
+            None,
+            initial_ts,
+        );
+        existing.original_command = Some(r"C:\Legit\app.exe".to_string());
+
+        // Case A: auto_block enabled -> queues enforcement for HKCU tampered entry.
+        let mut state_a = AppStateData {
+            initialized: true,
+            settings: GuardSettings::default(),
+            entries: vec![existing.clone()],
+            events: Vec::new(),
+        };
+        let mut to_enforce = Vec::new();
+        let mut alerts = Vec::new();
+        reconcile_entries(
+            &mut state_a,
+            vec![app_v2.clone()],
+            false,
+            true,
+            true,
+            "en",
+            scan_ts,
+            &mut to_enforce,
+            &mut alerts,
+        );
+        assert_eq!(to_enforce.len(), 1);
+        assert!(matches!(
+            to_enforce[0].reason,
+            EnforceReason::Tampered {
+                is_command: true,
+                ..
+            }
+        ));
+
+        // Case B: auto_block disabled -> repeated command change logs an event and alert.
+        let mut state_b = AppStateData {
+            initialized: true,
+            settings: GuardSettings {
+                auto_block_new: false,
+                ..GuardSettings::default()
+            },
+            entries: vec![existing],
+            events: Vec::new(),
+        };
+        let mut to_enforce_b = Vec::new();
+        let mut alerts_b = Vec::new();
+        reconcile_entries(
+            &mut state_b,
+            vec![app_v2],
+            false,
+            true,
+            false,
+            "en",
+            scan_ts,
+            &mut to_enforce_b,
+            &mut alerts_b,
+        );
+        assert!(to_enforce_b.is_empty());
+        assert_eq!(state_b.events.len(), 1);
+        assert_eq!(
+            state_b.events[0].kind.as_deref(),
+            Some("entry_tampered_command")
+        );
+        assert_eq!(alerts_b.len(), 1);
+    }
+
+    #[test]
+    fn short_hash_is_utf8_safe() {
+        assert_eq!(short_hash(None), "—");
+        assert_eq!(short_hash(Some("abcdef")), "abcdef");
+        assert_eq!(short_hash(Some("0123456789abcdef")), "0123456789");
+        assert_eq!(short_hash(Some("абвгдежзийкл")), "абвгдежзий");
+        assert_eq!(
+            short_hash(Some("🚀🔥✨🎉🎊🎯🎲🎮🎸🎹🎤")),
+            "🚀🔥✨🎉🎊🎯🎲🎮🎸🎹"
+        );
     }
 }

@@ -50,7 +50,7 @@ body:
     attributes:
       label: AutorunGuard version
       description: Version shown in the app or release tag.
-      placeholder: 0.3.0
+      placeholder: 0.4.0
     validations:
       required: true
 

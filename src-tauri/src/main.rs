@@ -332,6 +332,11 @@ fn main() {
             });
             apply_locale_to_chrome(app.handle(), &initial_locale);
 
+            // Allow a second (even non-elevated) instance to focus this window across UIPI.
+            let focus_app = app.handle().clone();
+            app.state::<SingleInstanceGuard>()
+                .spawn_focus_listener(move || show_main_window(&focus_app));
+
             // Start real-time event-driven + fallback autorun monitoring loop.
             engine.start_background_watcher(app.handle().clone());
             Ok(())

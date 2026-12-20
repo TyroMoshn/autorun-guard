@@ -6,6 +6,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-20
+
+### Added
+- `storage_save_error` event for failed database writes.
+- Bulk block action (`#btnBulkBlock` / `event.bulk_blocked`) for multi-selected entries.
+- Cross-UIPI single-instance focus listener so a standard-user launch can bring an elevated instance to the foreground.
+- Full validation for all locale files in CI.
+- Expanded Rust unit test suite (19+ tests).
+- Inspector drawer ARIA labels.
+
+### Fixed
+- Elevated single-instance mutex `ERROR_ACCESS_DENIED` bypass.
+- Added SDDL security descriptor for the cross-UIPI show-window event.
+- Prevented infinite `Tampered` re-enforcement toast and event flood.
+- Fixed transient OS watcher arm failure recovery and pending-watch starvation.
+- Made `short_hash` UTF-8 safe.
+- Handled `<Enabled>0</Enabled>` XML trigger values in Task Scheduler parsing.
+- Fixed `explorer.exe /select,` quoting for paths containing spaces.
+- Truncated `safe_name` for quarantine temporary files to avoid overly long filenames.
+- Switched CI locale key parity check to case-sensitive (`Ordinal`) comparison.
+- Avoided running a full COM scan on theme or language changes.
+- Reworded `error.self_autostart_admin_required` neutrally for both enabling and disabling the elevated autostart task.
+- Fixed poll interval parsing so `0` clamps to `1` instead of falling back to `5`.
+- Added delete tooltips (`action.delete_forever_tooltip`) to `Pending` and `Blocked` entry delete buttons.
+
 ## [0.3.0] - 2026-12-19
 
 ### Added
@@ -13,7 +38,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Event-driven OS watcher (`watcher.rs`) using `RegNotifyChangeKeyValue`, `FindFirstChangeNotificationW`, and `WaitForMultipleObjects` with 250 ms debounce and `tokio::sync::Notify` wakeup.
 - SHA-256 `(len, mtime)` file hash cache for Startup folders with safety window for recent writes.
 - Master-Detail UI redesign with Inspector Drawer, word-level tamper diff highlighting, sorting (`Status` / `Name` / `Recently seen`), multi-select bulk actions, theme switcher (`System` / `Dark` / `Light`), and JSON whitelist import.
-- Multi-language UI with embedded dictionaries: complete **English (`en`)** and **Russian (`ru`)** translations (283 keys), plus 6 community-ready templates (`de`, `es`, `fr`, `zh-CN`, `ja`, `pt-BR`) with explicit fallback to English.
+- Multi-language UI with embedded dictionaries: complete **English (`en`)** and **Russian (`ru`)** translations (286 keys), plus 6 community-ready templates (`de`, `es`, `fr`, `zh-CN`, `ja`, `pt-BR`) with explicit fallback to English.
 - Live localization for the system tray menu, tray tooltip, and window title when switching languages.
 - Structured `GuardEvent` and `AppError` types with localization keys and parameter maps so logs and errors render in the active language.
 - Localization contributor guide in `locales/README.md`.

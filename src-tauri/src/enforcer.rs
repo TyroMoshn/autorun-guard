@@ -191,6 +191,7 @@ pub fn delete_permanently(entry: &StartupEntry, quarantine_dir: &Path) -> Result
             | SourceKind::RegistryWow64Run
             | SourceKind::RegistryWow64RunOnce => {
                 delete_registry_value(&entry.source, &entry.name)?;
+                let _ = remove_startup_approved_value(&entry.source, &entry.name);
             }
             SourceKind::StartupFolderUser | SourceKind::StartupFolderAllUsers => {
                 if !is_startup_location_allowed(&entry.source, &entry.location) {
@@ -213,6 +214,7 @@ pub fn delete_permanently(entry: &StartupEntry, quarantine_dir: &Path) -> Result
                     })?;
                 }
                 delete_quarantined_artifact(entry, quarantine_dir)?;
+                let _ = remove_startup_approved_value(&entry.source, &entry.name);
             }
             SourceKind::ScheduledTask => {
                 crate::tasks_com::delete_task(&entry.location)?;
@@ -237,14 +239,18 @@ pub fn enable_or_restore(entry: &StartupEntry, quarantine_dir: &Path) -> Result<
             | SourceKind::RegistryHklmRun
             | SourceKind::RegistryHklmRunOnce
             | SourceKind::RegistryWow64Run
-            | SourceKind::RegistryWow64RunOnce => write_registry_value(
-                &entry.source,
-                &entry.name,
-                &entry.command,
-                entry.reg_value_type.as_deref(),
-            ),
+            | SourceKind::RegistryWow64RunOnce => {
+                write_registry_value(
+                    &entry.source,
+                    &entry.name,
+                    &entry.command,
+                    entry.reg_value_type.as_deref(),
+                )?;
+                ensure_startup_approved_enabled(&entry.source, &entry.name)
+            }
             SourceKind::StartupFolderUser | SourceKind::StartupFolderAllUsers => {
-                restore_startup_file(entry, quarantine_dir)
+                restore_startup_file(entry, quarantine_dir)?;
+                ensure_startup_approved_enabled(&entry.source, &entry.name)
             }
             SourceKind::ScheduledTask => {
                 crate::tasks_com::set_task_enabled(&entry.location, true)
@@ -523,6 +529,23 @@ fn write_registry_value(
 }
 
 #[cfg(windows)]
+fn truncate_filename_utf8(name: &str, max_chars: usize) -> String {
+    if name.chars().count() <= max_chars {
+        return name.to_string();
+    }
+    if let Some(dot) = name.rfind('.') {
+        let ext = &name[dot..];
+        let ext_chars = ext.chars().count();
+        if dot > 0 && ext_chars <= 16 && ext_chars < max_chars {
+            let stem_budget = max_chars - ext_chars;
+            let stem: String = name[..dot].chars().take(stem_budget).collect();
+            return format!("{stem}{ext}");
+        }
+    }
+    name.chars().take(max_chars).collect()
+}
+
+#[cfg(windows)]
 fn quarantine_startup_file(
     entry: &StartupEntry,
     quarantine_dir: &Path,
@@ -563,9 +586,12 @@ fn quarantine_startup_file(
             params_map([("detail", detail)]),
         )
     })?;
-    let safe_name = entry
-        .name
-        .replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+    let safe_name = truncate_filename_utf8(
+        &entry
+            .name
+            .replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_"),
+        100,
+    );
     // Append `.quarantined` so accidentally double-clicking in Explorer won't execute it.
     let dest = quarantine_dir.join(format!("{}_{}.quarantined", entry.id, safe_name));
     let nonce = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
@@ -598,16 +624,13 @@ fn quarantine_startup_file(
             params_map([("detail", detail)]),
         ));
     }
-    std::fs::rename(&tmp_dest, &dest).map_err(|e| {
-        let detail = e.to_string();
-        AppError::with_params(
-            "quarantine_copy_failed",
-            format!("Failed to finalize quarantined file: {detail}"),
-            params_map([("detail", detail)]),
-        )
-    })?;
-
-    Ok(dest.to_string_lossy().to_string())
+    if crate::win_utils::atomic_replace_file(&tmp_dest, &dest).is_ok() {
+        Ok(dest.to_string_lossy().to_string())
+    } else {
+        // `src` was already removed and `tmp_dest` safely holds the quarantined copy inside
+        // `quarantine_dir`. Track `tmp_dest` rather than returning an error and orphaning the file.
+        Ok(tmp_dest.to_string_lossy().to_string())
+    }
 }
 
 #[cfg(windows)]
@@ -656,4 +679,183 @@ fn restore_startup_file(entry: &StartupEntry, quarantine_dir: &Path) -> Result<(
         let _ = std::fs::remove_file(src);
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn startup_approved_target(source: &SourceKind) -> Option<(winreg::HKEY, &'static str)> {
+    use winreg::enums::*;
+    match source {
+        SourceKind::RegistryHkcuRun => Some((
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+        )),
+        SourceKind::RegistryHklmRun => Some((
+            HKEY_LOCAL_MACHINE,
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+        )),
+        SourceKind::RegistryWow64Run => Some((
+            HKEY_LOCAL_MACHINE,
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32",
+        )),
+        SourceKind::StartupFolderUser => Some((
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder",
+        )),
+        SourceKind::StartupFolderAllUsers => Some((
+            HKEY_LOCAL_MACHINE,
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder",
+        )),
+        _ => None,
+    }
+}
+
+/// If Windows Task Manager previously disabled this entry in `Explorer\StartupApproved`,
+/// resets its state byte to enabled (`0x02`) so restoring the entry actually takes effect.
+#[cfg(windows)]
+fn ensure_startup_approved_enabled(source: &SourceKind, value_name: &str) -> Result<(), AppError> {
+    use std::io::ErrorKind;
+    use winreg::enums::*;
+    use winreg::{RegKey, RegValue};
+
+    let Some((hive, subkey)) = startup_approved_target(source) else {
+        return Ok(());
+    };
+
+    let root = RegKey::predef(hive);
+    let key = match root.open_subkey_with_flags(subkey, KEY_READ | KEY_SET_VALUE) {
+        Ok(k) => k,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            // Only fail if the value is actually present and disabled in StartupApproved.
+            let is_disabled = root
+                .open_subkey_with_flags(subkey, KEY_READ)
+                .ok()
+                .and_then(|ro| ro.get_raw_value(value_name).ok())
+                .and_then(|raw| raw.bytes.first().copied())
+                .map(|b| (b & 1) == 1)
+                .unwrap_or(false);
+            if !is_disabled {
+                return Ok(());
+            }
+            let detail = e.to_string();
+            return Err(AppError::with_params(
+                "registry_write_denied",
+                format!(
+                    "Write access denied to registry key {subkey} (run as administrator): {detail}"
+                ),
+                params_map([("subkey", subkey.to_string()), ("detail", detail)]),
+            ));
+        }
+    };
+
+    let is_disabled = key
+        .get_raw_value(value_name)
+        .ok()
+        .and_then(|raw| raw.bytes.first().copied())
+        .map(|b| (b & 1) == 1)
+        .unwrap_or(false);
+
+    if is_disabled {
+        let enabled_bytes = vec![
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let raw = RegValue {
+            bytes: enabled_bytes,
+            vtype: RegType::REG_BINARY,
+        };
+        key.set_raw_value(value_name, &raw).map_err(|e| {
+            let detail = e.to_string();
+            AppError::with_params(
+                "registry_write_failed",
+                format!("Failed to update StartupApproved for '{value_name}': {detail}"),
+                params_map([("name", value_name.to_string()), ("detail", detail)]),
+            )
+        })?;
+    }
+
+    Ok(())
+}
+
+#[cfg(windows)]
+fn remove_startup_approved_value(source: &SourceKind, value_name: &str) -> Result<(), AppError> {
+    use std::io::ErrorKind;
+    use winreg::enums::*;
+    use winreg::RegKey;
+
+    let Some((hive, subkey)) = startup_approved_target(source) else {
+        return Ok(());
+    };
+    let root = RegKey::predef(hive);
+    let Ok(key) = root.open_subkey_with_flags(subkey, KEY_SET_VALUE) else {
+        return Ok(());
+    };
+    match key.delete_value(value_name) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => {
+            let detail = e.to_string();
+            Err(AppError::with_params(
+                "registry_delete_failed",
+                format!("Failed to delete StartupApproved value '{value_name}': {detail}"),
+                params_map([("name", value_name.to_string()), ("detail", detail)]),
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_safe_id_allows_alnum_dash_underscore_and_rejects_traversal() {
+        assert!(is_safe_id("abc123_DEF-456"));
+        assert!(!is_safe_id(""));
+        assert!(!is_safe_id("../evil"));
+        assert!(!is_safe_id(r"..\..\evil"));
+        assert!(!is_safe_id("a/b"));
+        assert!(!is_safe_id("C:file"));
+    }
+
+    #[test]
+    fn path_containment_and_quarantine_validation_work() {
+        let nonce = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "autorun-guard-enforcer-test-{}-{nonce}",
+            std::process::id()
+        ));
+        let qdir = root.join("quarantine");
+        std::fs::create_dir_all(&qdir).unwrap();
+
+        let inside_existing = qdir.join("id1_app.lnk.quarantined");
+        std::fs::write(&inside_existing, b"test").unwrap();
+
+        let outside_existing = root.join("outside.txt");
+        std::fs::write(&outside_existing, b"outside").unwrap();
+
+        assert!(is_path_within(&inside_existing, &qdir));
+        assert!(!is_path_within(&qdir, &qdir));
+        assert!(!is_path_within(&outside_existing, &qdir));
+
+        assert!(is_quarantine_path_allowed(
+            &inside_existing.to_string_lossy(),
+            &qdir
+        ));
+        let inside_nonexistent = qdir.join("id2_future.quarantined");
+        assert!(is_quarantine_path_allowed(
+            &inside_nonexistent.to_string_lossy(),
+            &qdir
+        ));
+        assert!(!is_quarantine_path_allowed(
+            &outside_existing.to_string_lossy(),
+            &qdir
+        ));
+        let traversal = qdir.join("..").join("outside.txt");
+        assert!(!is_quarantine_path_allowed(
+            &traversal.to_string_lossy(),
+            &qdir
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

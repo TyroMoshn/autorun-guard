@@ -211,6 +211,30 @@ mod imp {
         }
     }
 
+    pub fn is_task_enabled(task_full_name: &str) -> bool {
+        let Ok((folder_path, task_name)) = split_task_path(task_full_name) else {
+            return false;
+        };
+        let Ok(session) = connect_service() else {
+            return false;
+        };
+        let folder = match unsafe { session.service.GetFolder(&BSTR::from(folder_path)) } {
+            Ok(f) => f,
+            Err(e) if e.code() == E_ACCESSDENIED => return true,
+            Err(_) => return false,
+        };
+        match unsafe { folder.GetTask(&BSTR::from(task_name)) } {
+            Ok(task) => unsafe { task.Enabled() }
+                .map(|b| b != VARIANT_FALSE)
+                .unwrap_or_else(|_| {
+                    unsafe { task.State() }
+                        .map(|st| st != TASK_STATE_DISABLED)
+                        .unwrap_or(true)
+                }),
+            Err(e) => e.code() == E_ACCESSDENIED,
+        }
+    }
+
     pub fn set_task_enabled(task_full_name: &str, enable: bool) -> Result<(), AppError> {
         let (folder_path, task_name) = split_task_path(task_full_name)?;
         let session = connect_service().map_err(|detail| {
@@ -349,7 +373,8 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::{
-    create_elevated_logon_task, delete_task, scan_scheduled_tasks, set_task_enabled, task_exists,
+    create_elevated_logon_task, delete_task, is_task_enabled, scan_scheduled_tasks,
+    set_task_enabled, task_exists,
 };
 
 #[cfg(not(windows))]
@@ -361,6 +386,12 @@ pub fn scan_scheduled_tasks() -> Option<Vec<ScannedEntry>> {
 #[cfg(not(windows))]
 #[allow(dead_code)]
 pub fn task_exists(_task_full_name: &str) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn is_task_enabled(_task_full_name: &str) -> bool {
     false
 }
 
@@ -386,18 +417,21 @@ pub fn create_elevated_logon_task(
     Ok(())
 }
 
-/// Checks whether Task Scheduler XML contains a `<LogonTrigger>` or `<BootTrigger>` inside `<Triggers>`.
+/// Checks whether Task Scheduler XML contains an enabled `<LogonTrigger>` or `<BootTrigger>`
+/// inside `<Triggers>` (ignoring XML comments and triggers explicitly marked `<Enabled>false</Enabled>`).
 pub fn xml_has_logon_or_boot_trigger(xml: &str) -> bool {
-    let Some(triggers_block) = extract_tag_inner(xml, "Triggers") else {
+    let cleaned = strip_xml_comments(xml);
+    let Some(triggers_block) = extract_tag_inner(&cleaned, "Triggers") else {
         return false;
     };
-    contains_open_tag(triggers_block, "LogonTrigger")
-        || contains_open_tag(triggers_block, "BootTrigger")
+    has_enabled_trigger(triggers_block, "LogonTrigger")
+        || has_enabled_trigger(triggers_block, "BootTrigger")
 }
 
 /// Extracts all `<Exec>` and `<ComHandler>` actions from Task Scheduler XML.
 pub fn xml_extract_actions_command(xml: &str) -> String {
-    let Some(actions_block) = extract_tag_inner(xml, "Actions") else {
+    let cleaned = strip_xml_comments(xml);
+    let Some(actions_block) = extract_tag_inner(&cleaned, "Actions") else {
         return String::new();
     };
 
@@ -463,18 +497,63 @@ pub fn build_elevated_logon_task_xml(exe_path: &str, args: &str) -> String {
     )
 }
 
-fn contains_open_tag(haystack: &str, tag: &str) -> bool {
-    let pattern = format!("<{tag}");
-    let mut rest = haystack;
-    while let Some(idx) = rest.find(&pattern) {
-        let after = &rest[idx + pattern.len()..];
-        if let Some(next_ch) = after.chars().next() {
-            if matches!(next_ch, '>' | ' ' | '\t' | '\r' | '\n' | '/') {
-                return true;
-            }
-        }
-        rest = after;
+fn strip_xml_comments(xml: &str) -> String {
+    if !xml.contains("<!--") {
+        return xml.to_string();
     }
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        if let Some(end) = after.find("-->") {
+            rest = &after[end + 3..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn has_enabled_trigger(triggers_block: &str, tag: &str) -> bool {
+    let open_prefix = format!("<{tag}");
+    let close_tag = format!("</{tag}>");
+    let mut cursor = triggers_block;
+
+    while let Some(start_idx) = cursor.find(&open_prefix) {
+        let after_prefix = &cursor[start_idx + open_prefix.len()..];
+        let Some(next_ch) = after_prefix.chars().next() else {
+            break;
+        };
+        if !matches!(next_ch, '>' | ' ' | '\t' | '\r' | '\n' | '/') {
+            cursor = after_prefix;
+            continue;
+        }
+        let Some(open_end) = after_prefix.find('>') else {
+            break;
+        };
+        // Self-closing `<LogonTrigger />` / `<BootTrigger />` defaults to Enabled=true in Task Scheduler.
+        if after_prefix[..open_end].trim_end().ends_with('/') {
+            return true;
+        }
+        let content_start = &after_prefix[open_end + 1..];
+        let Some(close_idx) = content_start.find(&close_tag) else {
+            break;
+        };
+        let inner = &content_start[..close_idx];
+        let explicitly_disabled = extract_tag_inner(inner, "Enabled")
+            .map(|val| {
+                let v = val.trim();
+                v.eq_ignore_ascii_case("false") || v == "0"
+            })
+            .unwrap_or(false);
+        if !explicitly_disabled {
+            return true;
+        }
+        cursor = &content_start[close_idx + close_tag.len()..];
+    }
+
     false
 }
 
@@ -526,12 +605,46 @@ fn escape_xml(input: &str) -> String {
 }
 
 fn unescape_xml(input: &str) -> String {
-    input
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..semi];
+            let decoded = match entity {
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "amp" => Some('&'),
+                _ => {
+                    if let Some(hex) = entity
+                        .strip_prefix("#x")
+                        .or_else(|| entity.strip_prefix("#X"))
+                    {
+                        u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                    } else if let Some(dec) = entity.strip_prefix('#') {
+                        dec.parse::<u32>().ok().and_then(char::from_u32)
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]
@@ -574,6 +687,55 @@ mod tests {
         "#;
         assert!(!xml_has_logon_or_boot_trigger(xml));
         assert_eq!(xml_extract_actions_command(xml), "COM:{1234-5678}");
+    }
+
+    #[test]
+    fn ignores_disabled_and_commented_logon_triggers() {
+        let xml = r#"
+        <Task version="1.2">
+          <Triggers>
+            <!-- <LogonTrigger><Enabled>true</Enabled></LogonTrigger> -->
+            <LogonTrigger><Enabled>false</Enabled></LogonTrigger>
+            <BootTrigger><Enabled>FALSE</Enabled></BootTrigger>
+            <LogonTrigger><Enabled>0</Enabled></LogonTrigger>
+          </Triggers>
+        </Task>
+        "#;
+        assert!(!xml_has_logon_or_boot_trigger(xml));
+    }
+
+    #[test]
+    fn accepts_self_closing_and_mixed_enabled_triggers() {
+        let xml_self = r#"<Task><Triggers><BootTrigger /></Triggers></Task>"#;
+        assert!(xml_has_logon_or_boot_trigger(xml_self));
+
+        let xml_mixed = r#"
+        <Task>
+          <Triggers>
+            <LogonTrigger><Enabled>false</Enabled></LogonTrigger>
+            <LogonTrigger><Enabled>true</Enabled></LogonTrigger>
+          </Triggers>
+        </Task>
+        "#;
+        assert!(xml_has_logon_or_boot_trigger(xml_mixed));
+    }
+
+    #[test]
+    fn unescapes_numeric_entities_without_double_decoding() {
+        let xml = r#"
+        <Task>
+          <Actions>
+            <Exec>
+              <Command>C:\Apps\A&#38;B\tool.exe</Command>
+              <Arguments>--val=&#x22;ok&#x22; --literal=&amp;lt;</Arguments>
+            </Exec>
+          </Actions>
+        </Task>
+        "#;
+        assert_eq!(
+            xml_extract_actions_command(xml),
+            r#"C:\Apps\A&B\tool.exe --val="ok" --literal=&lt;"#
+        );
     }
 
     #[test]

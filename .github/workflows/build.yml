@@ -57,12 +57,18 @@ jobs:
             }
           }
 
-          $enMessages = @{}
+          $enMessages = [System.Collections.Generic.Dictionary[string,string]]::new([System.StringComparer]::Ordinal)
           foreach ($prop in $parsed['en.json'].messages.PSObject.Properties) {
+            if ($enMessages.ContainsKey($prop.Name)) {
+              throw "Duplicate key '$($prop.Name)' in en.json"
+            }
             $enMessages[$prop.Name] = [string]$prop.Value
           }
-          $ruMessages = @{}
+          $ruMessages = [System.Collections.Generic.Dictionary[string,string]]::new([System.StringComparer]::Ordinal)
           foreach ($prop in $parsed['ru.json'].messages.PSObject.Properties) {
+            if ($ruMessages.ContainsKey($prop.Name)) {
+              throw "Duplicate key '$($prop.Name)' in ru.json"
+            }
             $ruMessages[$prop.Name] = [string]$prop.Value
           }
 
@@ -93,7 +99,32 @@ jobs:
             throw "Found $mismatchCount placeholder mismatch(es) between en.json and ru.json."
           }
 
-          Write-Host "Locale parity OK: $($enMessages.Count) keys match between en.json and ru.json."
+          # Validate all other locale files for unknown keys and placeholder parity on translated strings.
+          $otherErrors = 0
+          foreach ($fileName in ($parsed.Keys | Sort-Object)) {
+            if ($fileName -eq 'en.json' -or $fileName -eq 'ru.json') { continue }
+            foreach ($prop in $parsed[$fileName].messages.PSObject.Properties) {
+              $k = $prop.Name
+              $v = [string]$prop.Value
+              if (-not $enMessages.ContainsKey($k)) {
+                Write-Host "::error::Unknown key '$k' in $fileName (not present in en.json)"
+                $otherErrors++
+                continue
+              }
+              if ([string]::IsNullOrWhiteSpace($v)) { continue }
+              $enParams = @($placeholderRegex.Matches($enMessages[$k]) | ForEach-Object { $_.Value } | Sort-Object -Unique)
+              $locParams = @($placeholderRegex.Matches($v) | ForEach-Object { $_.Value } | Sort-Object -Unique)
+              if (($enParams -join ',') -ne ($locParams -join ',')) {
+                Write-Host "::error::Placeholder mismatch for '$k' in ${fileName}: en=[$($enParams -join ',')] loc=[$($locParams -join ',')]"
+                $otherErrors++
+              }
+            }
+          }
+          if ($otherErrors -gt 0) {
+            throw "Found $otherErrors locale validation error(s) in additional locale files."
+          }
+
+          Write-Host "Locale parity OK: $($enMessages.Count) keys match between en.json and ru.json (all locales validated)."
 
       - name: Check UI JavaScript syntax
         shell: powershell

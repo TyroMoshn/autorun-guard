@@ -184,6 +184,42 @@ pub fn resolve_locale(preferred: Option<&str>) -> String {
     detect_system_locale()
 }
 
+#[cfg(windows)]
+fn map_primary_lang_id(primary_lang: u16) -> &'static str {
+    match primary_lang {
+        0x19 => "ru",
+        0x07 => "de",
+        0x0A => "es",
+        0x0C => "fr",
+        0x04 => "zh-CN",
+        0x11 => "ja",
+        0x16 => "pt-BR",
+        _ => DEFAULT_LOCALE,
+    }
+}
+
+#[cfg(not(windows))]
+fn map_env_lang(val: &str) -> &'static str {
+    let lower = val.trim().to_lowercase();
+    if lower.starts_with("ru") {
+        "ru"
+    } else if lower.starts_with("de") {
+        "de"
+    } else if lower.starts_with("es") {
+        "es"
+    } else if lower.starts_with("fr") {
+        "fr"
+    } else if lower.starts_with("zh") {
+        "zh-CN"
+    } else if lower.starts_with("ja") {
+        "ja"
+    } else if lower.starts_with("pt") {
+        "pt-BR"
+    } else {
+        DEFAULT_LOCALE
+    }
+}
+
 pub fn detect_system_locale() -> String {
     #[cfg(windows)]
     let candidate = {
@@ -192,12 +228,7 @@ pub fn detect_system_locale() -> String {
             fn GetUserDefaultUILanguage() -> u16;
         }
         let lang_id = unsafe { GetUserDefaultUILanguage() };
-        let primary_lang = lang_id & 0x03FF;
-        if primary_lang == 0x19 {
-            "ru"
-        } else {
-            DEFAULT_LOCALE
-        }
+        map_primary_lang_id(lang_id & 0x03FF)
     };
 
     #[cfg(not(windows))]
@@ -206,10 +237,10 @@ pub fn detect_system_locale() -> String {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| std::env::var("LANG").ok());
-        match env_lang {
-            Some(val) if val.to_lowercase().starts_with("ru") => "ru",
-            _ => DEFAULT_LOCALE,
-        }
+        env_lang
+            .as_deref()
+            .map(map_env_lang)
+            .unwrap_or(DEFAULT_LOCALE)
     };
 
     // Never auto-select incomplete stub locales.
@@ -261,4 +292,43 @@ pub fn t_fmt(locale: &str, key: &str, params: &[(&str, &str)]) -> String {
     }
     out.push_str(rest);
     out
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_locales_load_and_en_ru_are_complete() {
+        let locales = list_locales();
+        assert!(locales.len() >= 2);
+        assert!(is_known_locale("en"));
+        assert!(is_known_locale("ru"));
+        assert!(is_locale_complete("en"));
+        assert!(is_locale_complete("ru"));
+        assert!(!is_known_locale("xx-INVALID"));
+    }
+
+    #[test]
+    fn resolve_locale_honors_known_and_falls_back_for_unknown() {
+        assert_eq!(resolve_locale(Some("ru")), "ru");
+        assert_eq!(resolve_locale(Some("en")), "en");
+        let fallback = resolve_locale(Some("nonexistent"));
+        assert!(is_known_locale(&fallback));
+    }
+
+    #[test]
+    fn t_fmt_replaces_known_tokens_and_preserves_unknown() {
+        let formatted = t_fmt("en", "alert.new_blocked.body", &[("name", "TestApp"), ("source", "HKCU")]);
+        assert!(formatted.contains("TestApp"));
+        assert!(formatted.contains("HKCU"));
+
+        // Unknown key returns key itself without panicking.
+        assert_eq!(t("en", "missing.test.key"), "missing.test.key");
+        assert_eq!(
+            t_fmt("en", "missing.test.key", &[("x", "1")]),
+            "missing.test.key"
+        );
+    }
 }

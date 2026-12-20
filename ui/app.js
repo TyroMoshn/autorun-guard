@@ -48,6 +48,7 @@ const el = {
   btnBulkClear: document.getElementById("btnBulkClear"),
   btnBulkAllow: document.getElementById("btnBulkAllow"),
   btnBulkDisable: document.getElementById("btnBulkDisable"),
+  btnBulkBlock: document.getElementById("btnBulkBlock"),
   btnBulkDelete: document.getElementById("btnBulkDelete"),
 
   viewEntries: document.getElementById("viewEntries"),
@@ -92,7 +93,8 @@ function escapeHtml(str) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function shortHash(hash) {
@@ -339,6 +341,7 @@ function renderBulkBar() {
     el.bulkCountLabel.textContent = I18N.t("bulk.selected", { count });
     el.btnBulkAllow.disabled = bulkBusy;
     el.btnBulkDisable.disabled = bulkBusy;
+    el.btnBulkBlock.disabled = bulkBusy;
     el.btnBulkDelete.disabled = bulkBusy;
   }
 }
@@ -372,14 +375,14 @@ function renderEntryActions(item, isInspector = false) {
     return `
       <button class="btn btn-success btn-sm" data-action="allow" data-id="${escapeHtml(item.id)}" ${disabledAttr}>${escapeHtml(labelAllow)}</button>
       <button class="btn btn-amber btn-sm" data-action="block" data-id="${escapeHtml(item.id)}" ${disabledAttr}>${escapeHtml(labelBlock)}</button>
-      <button class="btn btn-danger btn-sm" data-action="delete" data-id="${escapeHtml(item.id)}" ${disabledAttr}>${isInspector ? escapeHtml(labelDelete) : "✕"}</button>
+      <button class="btn btn-danger btn-sm" data-action="delete" data-id="${escapeHtml(item.id)}" title="${escapeHtml(labelDeleteForeverTip)}" ${disabledAttr}>${isInspector ? escapeHtml(labelDelete) : "✕"}</button>
     `;
   }
 
   if (item.status === "Blocked") {
     return `
       <button class="btn btn-success btn-sm" data-action="allow" data-id="${escapeHtml(item.id)}" ${disabledAttr}>${escapeHtml(labelAllow)}</button>
-      <button class="btn btn-danger btn-sm" data-action="delete" data-id="${escapeHtml(item.id)}" ${disabledAttr}>${isInspector ? escapeHtml(labelDelete) : "✕"}</button>
+      <button class="btn btn-danger btn-sm" data-action="delete" data-id="${escapeHtml(item.id)}" title="${escapeHtml(labelDeleteForeverTip)}" ${disabledAttr}>${isInspector ? escapeHtml(labelDelete) : "✕"}</button>
     `;
   }
 
@@ -498,16 +501,16 @@ function renderInspector() {
 
   const metaRows = [
     [I18N.t("inspector.meta_source"), getSourceLabel(item), false],
-    item.registry_value_type
-      ? [I18N.t("inspector.meta_reg_type"), item.registry_value_type, true]
+    item.reg_value_type
+      ? [I18N.t("inspector.meta_reg_type"), item.reg_value_type, true]
       : null,
     [I18N.t("inspector.meta_first_seen"), I18N.formatDate(item.first_seen), true],
     [I18N.t("inspector.meta_last_seen"), I18N.formatDate(item.last_seen), true],
     item.content_hash
       ? [I18N.t("inspector.meta_hash"), item.content_hash, true]
       : null,
-    item.quarantine_file
-      ? [I18N.t("inspector.meta_quarantine"), item.quarantine_file, true]
+    item.quarantine_path
+      ? [I18N.t("inspector.meta_quarantine"), item.quarantine_path, true]
       : null,
   ].filter(Boolean);
 
@@ -774,8 +777,12 @@ async function runEntryAction(action, id) {
   renderEntries();
   try {
     if (action === "allow") {
+      const prevStatus = snapshot?.entries.find((e) => e.id === id)?.status;
       snapshot = await invoke("allow_entry", { id });
-      showToast(I18N.t("toast.entry_allowed"), "ok");
+      showToast(
+        I18N.t(prevStatus === "Disabled" ? "toast.entry_enabled" : "toast.entry_allowed"),
+        "ok"
+      );
     } else if (action === "disable") {
       snapshot = await invoke("disable_entry", { id });
       showToast(I18N.t("toast.entry_disabled"), "warn");
@@ -810,6 +817,17 @@ async function runBulkAction(action, ids) {
   } catch (err) {
     showToast(I18N.formatError(err), "block");
     await refreshSnapshot();
+    if (snapshot) {
+      const expectedStatus =
+        action === "allow" ? "Allowed" : action === "disable" ? "Disabled" : action === "block" ? "Blocked" : null;
+      const byId = new Map(snapshot.entries.map((e) => [e.id, e]));
+      for (const id of ids) {
+        const current = byId.get(id);
+        if (!current || (expectedStatus && current.status === expectedStatus)) {
+          selectedIds.delete(id);
+        }
+      }
+    }
   } finally {
     bulkBusy = false;
     render();
@@ -818,7 +836,8 @@ async function runBulkAction(action, ids) {
 
 async function saveCurrentSettings(silent = false) {
   if (!snapshot) return;
-  const poll = Math.max(1, Math.min(60, Number(el.setPollInterval.value) || 5));
+  const rawPoll = el.setPollInterval.value.trim() === "" ? NaN : Number(el.setPollInterval.value);
+  const poll = Math.max(1, Math.min(60, Number.isFinite(rawPoll) ? Math.round(rawPoll) : 5));
   el.setPollInterval.value = poll;
   const theme = el.setTheme.value || "system";
   applyTheme(theme);
@@ -899,6 +918,7 @@ el.btnBulkClear.addEventListener("click", () => {
 
 el.btnBulkAllow.addEventListener("click", () => runBulkAction("allow", [...selectedIds]));
 el.btnBulkDisable.addEventListener("click", () => runBulkAction("disable", [...selectedIds]));
+el.btnBulkBlock.addEventListener("click", () => runBulkAction("block", [...selectedIds]));
 el.btnBulkDelete.addEventListener("click", () => {
   if (!snapshot) return;
   const targets = snapshot.entries.filter((e) => selectedIds.has(e.id));
@@ -1182,7 +1202,7 @@ el.btnExportJson.addEventListener("click", async () => {
     a.href = url;
     a.download = "autorunguard-whitelist.json";
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
     showToast(I18N.t("toast.export_ok"), "ok");
   } catch (err) {
     showToast(I18N.formatError(err), "block");

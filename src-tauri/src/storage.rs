@@ -120,3 +120,105 @@ impl StoragePaths {
         win_utils::atomic_replace_file(&tmp_path, &self.state_file)
     }
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{EntryStatus, GuardSettings, SourceKind, StartupEntry};
+
+    fn temp_storage_paths(tag: &str) -> StoragePaths {
+        let nonce = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "autorun-guard-storage-test-{tag}-{}-{nonce}",
+            std::process::id()
+        ));
+        let quarantine_dir = dir.join("quarantine");
+        fs::create_dir_all(&quarantine_dir).unwrap();
+        StoragePaths {
+            state_file: dir.join("whitelist.json"),
+            quarantine_dir,
+            data_dir: dir,
+        }
+    }
+
+    #[test]
+    fn load_missing_file_returns_default_state() {
+        let paths = temp_storage_paths("missing");
+        let state = paths.load();
+        assert!(!state.initialized);
+        assert!(state.entries.is_empty());
+        assert!(state.events.is_empty());
+        let _ = fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn load_corrupted_json_creates_backup_and_error_event() {
+        let paths = temp_storage_paths("corrupt");
+        fs::write(&paths.state_file, "{ invalid json !!!").unwrap();
+
+        let state = paths.load();
+        assert!(!state.initialized);
+        assert_eq!(state.events.len(), 1);
+        assert_eq!(
+            state.events[0].kind.as_deref(),
+            Some("storage_corrupted_backup")
+        );
+
+        let has_backup = fs::read_dir(&paths.data_dir)
+            .unwrap()
+            .flatten()
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("whitelist.json.corrupted.")
+            });
+        assert!(has_backup, "corrupted backup file must be created");
+        let _ = fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn save_and_load_backfills_computed_fields() {
+        let paths = temp_storage_paths("roundtrip");
+        let state = AppStateData {
+            initialized: true,
+            settings: GuardSettings::default(),
+            entries: vec![StartupEntry {
+                id: "entry_1".to_string(),
+                name: "SecurityHealth".to_string(),
+                command: r"%windir%\system32\SecurityHealthSystray.exe".to_string(),
+                original_command: None,
+                location: r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run".to_string(),
+                source: SourceKind::RegistryHklmRun,
+                source_label: String::new(),
+                source_category: String::new(),
+                requires_admin: false,
+                status: EntryStatus::Allowed,
+                present_in_system: true,
+                quarantine_path: None,
+                critical_key: None,
+                critical_hint: Some("legacy".to_string()),
+                critical_badge: Some("legacy".to_string()),
+                reg_value_type: Some("REG_EXPAND_SZ".to_string()),
+                content_hash: None,
+                original_content_hash: None,
+                can_restore_original: false,
+                first_seen: "2026-12-20T00:00:00Z".to_string(),
+                last_seen: "2026-12-20T00:00:00Z".to_string(),
+            }],
+            events: Vec::new(),
+        };
+
+        paths.save(&state).unwrap();
+        let loaded = paths.load();
+        assert!(loaded.initialized);
+        assert_eq!(loaded.entries.len(), 1);
+        let entry = &loaded.entries[0];
+        assert!(entry.can_restore_original);
+        assert!(!entry.source_label.is_empty());
+        assert!(entry.critical_key.is_some());
+        assert!(entry.critical_badge.is_none());
+        assert!(entry.critical_hint.is_none());
+        let _ = fs::remove_dir_all(&paths.data_dir);
+    }
+}

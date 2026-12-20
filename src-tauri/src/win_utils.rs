@@ -4,6 +4,8 @@ use std::sync::Mutex;
 
 #[cfg(windows)]
 const MAIN_WINDOW_PROP: &str = "AutorunGuard.MainWindow";
+#[cfg(windows)]
+const SHOW_WINDOW_EVENT_NAME: &str = r"Local\AutorunGuard_ShowWindow_Event";
 
 /// Holds a process-wide named mutex on Windows to prevent multiple instances
 /// from racing on whitelist.json and quarantine files.
@@ -19,7 +21,7 @@ impl SingleInstanceGuard {
         #[cfg(windows)]
         {
             use windows_sys::Win32::Foundation::{
-                CloseHandle, GetLastError, ERROR_ALREADY_EXISTS,
+                CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
             };
             use windows_sys::Win32::System::Threading::CreateMutexW;
 
@@ -27,6 +29,11 @@ impl SingleInstanceGuard {
             unsafe {
                 let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
                 if handle.is_null() {
+                    if GetLastError() == ERROR_ACCESS_DENIED {
+                        // Elevated instance already holds the mutex with restricted ACL.
+                        focus_existing_window();
+                        return None;
+                    }
                     // Fail open if mutex creation unexpectedly fails so app can still start.
                     return Some(Self {
                         handle: Mutex::new(None),
@@ -71,6 +78,7 @@ impl SingleInstanceGuard {
     pub fn reacquire(&self) {
         #[cfg(windows)]
         {
+            use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
             use windows_sys::Win32::System::Threading::CreateMutexW;
 
             let mut guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
@@ -79,10 +87,31 @@ impl SingleInstanceGuard {
                 unsafe {
                     let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
                     if !handle.is_null() {
-                        *guard = Some(handle as isize);
+                        if GetLastError() == ERROR_ALREADY_EXISTS {
+                            CloseHandle(handle);
+                        } else {
+                            *guard = Some(handle as isize);
+                        }
                     }
                 }
             }
+        }
+    }
+
+    /// Spawns a background listener for a named Win32 event so a second (even non-elevated)
+    /// instance can reliably unhide and focus this (possibly elevated) window across UIPI.
+    pub fn spawn_focus_listener(&self, on_focus: impl Fn() + Send + 'static) {
+        #[cfg(windows)]
+        {
+            let _ = std::thread::Builder::new()
+                .name("autorun-focus-listener".to_string())
+                .spawn(move || {
+                    run_focus_event_listener(on_focus);
+                });
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = on_focus;
         }
     }
 }
@@ -150,11 +179,99 @@ pub fn untag_main_window(hwnd_raw: isize) {
 pub fn untag_main_window(_hwnd_raw: isize) {}
 
 #[cfg(windows)]
+fn run_focus_event_listener(on_focus: impl Fn() + Send + 'static) {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, BOOL, WAIT_OBJECT_0};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+
+    const SDDL_REVISION_1: u32 = 1;
+    // Grant EVENT_MODIFY_STATE | SYNCHRONIZE to Interactive Users, full control to Admins & SYSTEM,
+    // and Medium mandatory label so non-elevated launches can signal an elevated instance across UIPI.
+    const FOCUS_EVENT_SDDL: &str = "D:(A;;0x00100002;;;IU)(A;;GA;;;BA)(A;;GA;;;SY)S:(ML;;NW;;;ME)";
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> BOOL;
+    }
+
+    let name = to_wide_null(SHOW_WINDOW_EVENT_NAME);
+    let event = unsafe {
+        let sddl = to_wide_null(FOCUS_EVENT_SDDL);
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        let sd_ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        ) != 0
+            && !sd.is_null();
+
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let sa_ptr = if sd_ok {
+            &sa as *const SECURITY_ATTRIBUTES
+        } else {
+            std::ptr::null()
+        };
+        let h = CreateEventW(sa_ptr, 0, 0, name.as_ptr());
+        if !sd.is_null() {
+            LocalFree(sd);
+        }
+        h
+    };
+
+    if event.is_null() {
+        return;
+    }
+
+    loop {
+        let res = unsafe { WaitForSingleObject(event, INFINITE) };
+        if res == WAIT_OBJECT_0 {
+            on_focus();
+        } else {
+            break;
+        }
+    }
+
+    unsafe {
+        CloseHandle(event);
+    }
+}
+
+#[cfg(windows)]
 fn focus_existing_window() {
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetPropW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
     };
+
+    // Prefer signaling the running instance's named event so focusing works even across
+    // Windows UIPI (non-elevated launcher -> elevated running AutorunGuard).
+    let event_name = to_wide_null(SHOW_WINDOW_EVENT_NAME);
+    let signaled = unsafe {
+        let h = OpenEventW(EVENT_MODIFY_STATE, 0, event_name.as_ptr());
+        if !h.is_null() {
+            let ok = SetEvent(h) != 0;
+            CloseHandle(h);
+            ok
+        } else {
+            false
+        }
+    };
+    if signaled {
+        return;
+    }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let prop_ptr = lparam as *const u16;
@@ -351,10 +468,13 @@ pub fn reveal_command_in_explorer(command: &str, location: &str) -> Result<(), A
             )
         })?;
 
-    let mut arg = std::ffi::OsString::from("/select,");
+    use std::os::windows::process::CommandExt;
+
+    let mut arg = std::ffi::OsString::from("/select,\"");
     arg.push(target.as_os_str());
+    arg.push("\"");
     std::process::Command::new(windows_exe("explorer.exe"))
-        .arg(arg)
+        .raw_arg(arg)
         .spawn()
         .map_err(|e| {
             let detail = e.to_string();
